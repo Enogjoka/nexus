@@ -491,6 +491,14 @@ above; most items make a sentence more exact.
   past 24 hours, open positions "among signals from the last 30 days", and the
   Activity range notice "among the actions loaded so far".
 - The chart no longer re-frames itself every hour as its window slides.
+- The chart could say "Showing 11 Sep to 25 Sep" while showing late October
+  with no markers. It had opened on the first, short candle window and did
+  not open again when the window covering the trades arrived. Where the chart
+  opens, and the sentence naming it, now come from one pure function
+  (`lib/chartFrame.ts`, with tests): it opens again when the prices first reach
+  the trades, never when the window only slides; the caption names the window
+  the chart was opened on; and a window chosen before the chart has a width is
+  applied once it has one.
 - The screenshot script redacts page-sourced text before printing it, because
   Chromium logs a failed WebSocket with its full URL.
 

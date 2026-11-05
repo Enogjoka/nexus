@@ -18,6 +18,7 @@ import {
 } from "lightweight-charts";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
+import { chartOpening, openingSentence, type Opening } from "@/lib/chartFrame";
 import { fmtDay, fmtDayTime, fmtTime, formatPrice, parseMs } from "@/lib/format";
 import { clusterMarkers, openRouter, openSwing, type MarkerCluster, type Timeframe } from "@/lib/logic";
 import type { Candle, RouterRow, SwingRow } from "@/lib/types";
@@ -63,6 +64,18 @@ function subscribeNarrow(onChange: () => void) {
 }
 function useNarrow(): boolean {
   return useSyncExternalStore(subscribeNarrow, () => window.matchMedia(narrowQuery).matches, () => false);
+}
+
+/**
+ * Show the opening window. False when the chart has no width yet (it sizes
+ * itself after layout, and a window set before then is lost): the size
+ * listener tries again.
+ */
+function openChart(chart: IChartApi, o: Opening): boolean {
+  if (chart.timeScale().width() <= 0) return false;
+  if (o.focused || o.narrowed) chart.timeScale().setVisibleRange({ from: o.from as UTCTimestamp, to: o.to as UTCTimestamp });
+  else chart.timeScale().fitContent();
+  return true;
 }
 
 function toMarker(c: MarkerCluster): SeriesMarker<Time> {
@@ -117,7 +130,7 @@ export default function PriceChart({
   const seriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const linesRef = useRef<IPriceLine[]>([]);
-  const fittedFor = useRef<string | null>(null);
+  const appliedKey = useRef<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const narrow = useNarrow();
 
@@ -138,19 +151,21 @@ export default function PriceChart({
     [swing, router, bars, tf],
   );
 
-  // Where the view opens: on the focus period if it overlaps the prices, else
-  // on everything; on phones, only the last PHONE_BARS bars of that.
-  const opening = useMemo(() => {
-    if (!bars.length) return null;
-    const first = bars[0].time as number;
-    const last = bars[bars.length - 1].time as number;
-    const focused = focus != null && focus.to > first && focus.from < last;
-    let from = focused ? Math.max(first, focus.from) : first;
-    const to = focused ? Math.min(last, focus.to) : last;
-    const narrowed = narrow && to - from > PHONE_BARS * TF_SECONDS[tf];
-    if (narrowed) from = to - PHONE_BARS * TF_SECONDS[tf];
-    return { from, to, first, last, focused, narrowed };
-  }, [bars, focus, narrow, tf]);
+  // Where the view opens (lib/chartFrame): the focus period once the prices
+  // reach it, else everything; on phones, the last PHONE_BARS bars of that.
+  // The window is latched by its key, so the caption names the window the
+  // chart was actually opened on, not one recomputed from newer data.
+  const live = useMemo(
+    () => chartOpening(bars.map((b) => b.time as number), focus, tf, TF_SECONDS[tf], narrow, PHONE_BARS),
+    [bars, focus, tf, narrow],
+  );
+  const [opened, setOpened] = useState<Opening | null>(null);
+  if (live && live.key !== opened?.key) setOpened(live);
+  const opening = live ? (opened?.key === live.key ? opened : live) : null;
+  const openingRef = useRef(opening);
+  useEffect(() => {
+    openingRef.current = opening;
+  });
 
   useEffect(() => {
     if (!box.current) return;
@@ -202,6 +217,18 @@ export default function PriceChart({
     };
   }, []);
 
+  // A window chosen before the chart had a width is applied once it has one.
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const onSize = () => {
+      const o = openingRef.current;
+      if (o && appliedKey.current !== o.key && openChart(chart, o)) appliedKey.current = o.key;
+    };
+    chart.timeScale().subscribeSizeChange(onSize);
+    return () => chart.timeScale().unsubscribeSizeChange(onSize);
+  }, []);
+
   useEffect(() => {
     const series = seriesRef.current;
     const chart = chartRef.current;
@@ -239,19 +266,11 @@ export default function PriceChart({
         }),
       );
     }
-    // Re-frame when the timeframe, the focus or the width class changes, or
-    // when the first bars arrive; never on a routine refresh (a sliding window
-    // drops its oldest bar every hour), so the operator's own scrolling is kept.
-    const frameKey = `${tf}|${focus?.from ?? ""}|${focus?.to ?? ""}|${narrow}|${bars.length > 0}`;
-    if (opening && fittedFor.current !== frameKey) {
-      if (opening.focused || opening.narrowed) {
-        chart.timeScale().setVisibleRange({ from: opening.from as UTCTimestamp, to: opening.to as UTCTimestamp });
-      } else {
-        chart.timeScale().fitContent();
-      }
-      fittedFor.current = frameKey;
-    }
-  }, [bars, clusters, swing, router, tf, focus, narrow, opening]);
+    // Open on the window once per key (see lib/chartFrame): again when the
+    // prices first reach the trades, never when the window merely slides, so
+    // the operator's own scrolling is kept.
+    if (opening && appliedKey.current !== opening.key && openChart(chart, opening)) appliedKey.current = opening.key;
+  }, [bars, clusters, swing, router, opening]);
 
   useEffect(() => {
     const chart = chartRef.current;
@@ -271,19 +290,13 @@ export default function PriceChart({
   const latest = bars.length ? bars[bars.length - 1] : null;
   const iso = (t: number) => new Date(t * 1000).toISOString();
   const latestText = latest ? `Latest price ${formatPrice(latest.close)}, bar of ${fmtDayTime(iso(latest.time))}.` : "";
-  let frame: string | null = null;
-  if (opening?.focused) {
-    frame = `Showing ${fmtDay(iso(opening.from))} to ${fmtDay(iso(opening.to))}, ${
-      opening.narrowed ? "the end of the period of the trades below" : "the period of the trades below"
-    }. Prices continue to ${fmtDayTime(iso(opening.last))}; drag the chart to see them. ${latestText}`;
-  } else if (opening?.narrowed) {
-    frame = `Showing the last ${PHONE_BARS} bars, from ${fmtDay(iso(opening.from))}. Drag the chart for older prices.`;
-  }
+  // The caption names the opened window; the latest price only when it is that window's last bar.
+  const frame = openingSentence(opening, latest && opening && latest.time === opening.last ? latest.close : null, PHONE_BARS);
   // Count what is actually marked: unfilled signals and rows outside the
   // candles have no marker.
   const trades = new Set(clusters.filter((c) => c.kind === "entry").flatMap((c) => c.ids.map((id) => `${c.book}:${id}`))).size;
-  const summary = opening
-    ? `Gold futures, ${TF_WORDS[tf]} candles from ${fmtDay(iso(opening.first))} to ${fmtDay(iso(opening.last))}. ${latestText} ${
+  const summary = live
+    ? `Gold futures, ${TF_WORDS[tf]} candles from ${fmtDay(iso(live.first))} to ${fmtDay(iso(live.last))}. ${latestText} ${
         trades ? `${trades} trade entr${trades === 1 ? "y" : "ies"} marked; every signal is listed in the tables below.` : "No trade entries marked."
       }`
     : "Gold futures price chart, no prices loaded.";
