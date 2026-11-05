@@ -12,11 +12,11 @@
     "publish-static": "node scripts/publish-static.mjs"
   },
   "dependencies": {
-    "@fontsource-variable/inter": "5.3.0",
-    "@fontsource-variable/jetbrains-mono": "5.3.0",
+    "@fontsource/barlow": "5.3.0",
+    "@fontsource/barlow-condensed": "5.3.0",
     "lightweight-charts": "5.2.1",
     "lucide-react": "1.49.0",
-    "next": "16.3.7",
+    "next": "16.4.3",
     "react": "19.2.8",
     "react-dom": "19.2.8"
   },
@@ -26,10 +26,11 @@
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "eslint": "9.39.5",
-    "eslint-config-next": "16.3.7",
+    "eslint-config-next": "16.4.3",
+    "playwright": "1.61.1",
     "tailwindcss": "4.3.3",
     "typescript": "5.9.3",
-    "vitest": "5.0.2"
+    "vitest": "5.0.5"
   },
   "description": "NEXUS Observatory web app: a static, read-only PWA served by observatory/api.py",
   "engines": {

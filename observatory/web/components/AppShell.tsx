@@ -5,9 +5,8 @@ import { useCallback, useState, useSyncExternalStore, type ReactNode } from "rea
 import { DataProvider } from "@/lib/data";
 import { forgetToken, getToken, subscribeToken } from "@/lib/token";
 
-import Nav from "./Nav";
-import StaleBanner from "./StaleBanner";
-import StatusBar from "./StatusBar";
+import DeskStrip from "./DeskStrip";
+import { Rail, TabBar } from "./Nav";
 import TokenScreen from "./TokenScreen";
 
 // The static shell renders with no data at all. Only after mount, on this
@@ -24,7 +23,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
   if (token === undefined) {
     // Pre-render and the first client frame: no storage has been read yet.
-    return <div className="min-h-dvh bg-bg" aria-busy="true" />;
+    return <div className="min-h-dvh bg-vault" aria-busy="true" />;
   }
   if (token === null) {
     return <TokenScreen rejected={rejected} onAccepted={() => setRejected(false)} />;
@@ -32,17 +31,14 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <DataProvider token={token} onAuthFail={onAuthFail}>
-      <div className="flex min-h-dvh">
-        <Nav variant="side" />
-        <div className="flex min-w-0 flex-1 flex-col">
-          <StatusBar />
-          <StaleBanner />
-          <main className="flex-1 px-3 pt-3 pb-[calc(4.5rem+env(safe-area-inset-bottom))] md:px-5 md:pb-6">
-            {children}
-          </main>
-        </div>
+      <Rail />
+      <div className="min-h-dvh md:pl-[72px]">
+        <DeskStrip />
+        <main className="mx-auto max-w-[1600px] px-4 pt-5 pb-[calc(5rem+env(safe-area-inset-bottom))] md:px-6 md:pb-10">
+          {children}
+        </main>
       </div>
-      <Nav variant="bottom" />
+      <TabBar />
     </DataProvider>
   );
 }

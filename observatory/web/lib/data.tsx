@@ -3,14 +3,25 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { ApiError, AuthError, apiGet, eventsSocketUrl } from "./api";
-import { parseMs } from "./logic";
-import type { EventsResponse, ObsEvent, PerfResponse, StateResponse, TradesResponse } from "./types";
+import { needsLatest, type WindowShape } from "./anchoring";
+import { parseMs } from "./format";
+import type {
+  AgentsResponse,
+  CandlesResponse,
+  EventsResponse,
+  ObsEvent,
+  PerfResponse,
+  StateResponse,
+  TradesResponse,
+} from "./types";
 
 // REST is polled every 10 s; the event feed is a WebSocket with exponential
 // backoff. Nothing is cached across page loads: a reload starts from nothing,
 // so stale trading data can never be shown as live.
 
 export const POLL_MS = 10_000;
+export const SLOW_POLL_MS = 60_000;
+export const AGENTS_POLL_MS = 15_000;
 const EVENTS_KEEP = 2000;
 const EVENTS_PAGE = 500;
 const BACKOFF_START_MS = 1000;
@@ -31,13 +42,28 @@ export interface Arrival {
   receivedMs: number;
 }
 
+/** A now-window, plus the latest-anchored window when the now-window is empty. */
+export interface AnchoredPoll<T> {
+  now: Polled<T>;
+  /** What to show: the latest window when anchoring kicked in, else the now-window. */
+  shown: T | null;
+  anchored: boolean;
+  /** The now-window is empty, older data exists, and the anchored answer has not arrived yet. */
+  pending: boolean;
+  error: string | null;
+}
+
 interface DataValue {
   token: string;
   onAuthFail: () => void;
   state: Polled<StateResponse>;
-  trades: Polled<TradesResponse>;
+  /** Open positions: 30 days of signals and router positions (open trades can be days old). */
+  positions: Polled<TradesResponse>;
   perfDay: Polled<PerfResponse>;
-  perfWeek: Polled<PerfResponse>;
+  perfWeek: AnchoredPoll<PerfResponse>;
+  /** The newest H1 candles, always anchored: the desk strip's gold price. */
+  price: Polled<CandlesResponse>;
+  agents: Polled<AgentsResponse>;
   events: ObsEvent[];
   arrivals: Arrival[];
   socket: SocketState;
@@ -98,6 +124,35 @@ export function usePoll<T>(
 
   return result;
 }
+
+/**
+ * Poll a windowed endpoint; when its now-window is empty but older data exists
+ * (see lib/anchoring), also poll the same path with anchor=latest and show that.
+ */
+export function useAnchoredPoll<T extends WindowShape>(
+  path: string | null,
+  token: string,
+  intervalMs: number,
+  onAuthFail: () => void,
+  isEmpty: (data: T) => boolean,
+): AnchoredPoll<T> {
+  const now = usePoll<T>(path, token, intervalMs, onAuthFail);
+  const want = now.data !== null && needsLatest(now.data, isEmpty(now.data));
+  const separator = path && path.includes("?") ? "&" : "?";
+  const latest = usePoll<T>(want && path ? `${path}${separator}anchor=latest` : null, token, intervalMs, onAuthFail);
+  const anchored = want && latest.data !== null;
+  return {
+    now,
+    shown: anchored ? latest.data : now.data,
+    anchored,
+    pending: want && latest.data === null && latest.error === null,
+    error: now.error ?? (want ? latest.error : null),
+  };
+}
+
+export const perfIsEmpty = (p: PerfResponse) => p.swing.rows.n === 0 && p.router.n === 0;
+export const tradesIsEmpty = (t: TradesResponse) => t.swing.count === 0 && t.router.count === 0;
+export const candlesIsEmpty = (c: CandlesResponse) => c.count === 0;
 
 function mergeEvents(current: ObsEvent[], incoming: ObsEvent[]): ObsEvent[] {
   if (incoming.length === 0) return current;
@@ -201,9 +256,11 @@ export function DataProvider({
   children: ReactNode;
 }) {
   const state = usePoll<StateResponse>("/api/v1/state", token, POLL_MS, onAuthFail);
-  const trades = usePoll<TradesResponse>("/api/v1/trades?days=7", token, POLL_MS, onAuthFail);
+  const positions = usePoll<TradesResponse>("/api/v1/trades?days=30", token, POLL_MS, onAuthFail);
   const perfDay = usePoll<PerfResponse>("/api/v1/perf?window=day", token, POLL_MS, onAuthFail);
-  const perfWeek = usePoll<PerfResponse>("/api/v1/perf?window=week", token, POLL_MS, onAuthFail);
+  const perfWeek = useAnchoredPoll<PerfResponse>("/api/v1/perf?window=week", token, POLL_MS, onAuthFail, perfIsEmpty);
+  const price = usePoll<CandlesResponse>("/api/v1/candles?tf=1h&days=2&anchor=latest", token, SLOW_POLL_MS, onAuthFail);
+  const agents = usePoll<AgentsResponse>("/api/v1/agents", token, AGENTS_POLL_MS, onAuthFail);
   const { events, arrivals, socket } = useEventStream(token, onAuthFail);
 
   const asOf = parseMs(state.data?.as_of);
@@ -211,7 +268,10 @@ export function DataProvider({
 
   return (
     <DataContext.Provider
-      value={{ token, onAuthFail, state, trades, perfDay, perfWeek, events, arrivals, socket, serverOffsetMs }}
+      value={{
+        token, onAuthFail, state, positions, perfDay, perfWeek, price, agents,
+        events, arrivals, socket, serverOffsetMs,
+      }}
     >
       {children}
     </DataContext.Provider>

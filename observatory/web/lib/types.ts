@@ -108,7 +108,13 @@ export interface BookBlock<T> {
   rows: T[];
 }
 
-export interface TradesResponse {
+/** Task O3b: windows end at now by default, or at the newest row with anchor=latest. */
+export interface Anchored {
+  anchor?: "now" | "latest";
+  newest_data_at?: string | null;
+}
+
+export interface TradesResponse extends Anchored {
   window_days: number;
   since: string;
   until: string;
@@ -127,7 +133,7 @@ export interface PerfBlock {
   expectancy_r?: number | null;
 }
 
-export interface PerfResponse {
+export interface PerfResponse extends Anchored {
   window: "day" | "week" | "all";
   since: string | null;
   until: string;
@@ -173,10 +179,64 @@ export interface Candle {
   is_anomaly: boolean | null;
 }
 
-export interface CandlesResponse {
+export interface CandlesResponse extends Anchored {
   symbol: string;
   tf: "1h" | "4h" | "1d";
   since: string;
+  until?: string;
   count: number;
   candles: Candle[];
+}
+
+// --------------------------------------------------------------------------
+// Task O2b: the agent action log
+// --------------------------------------------------------------------------
+
+export type AgentStatus = "active" | "quiet" | "failing" | "never seen";
+
+export interface AgentRow {
+  agent: string;
+  ring: Ring;
+  status: AgentStatus;
+  last_ts: string | null;
+  last_level: string | null;
+  last_message: string | null;
+  counts_1h: Record<string, number>;
+  counts_24h: Record<string, number>;
+  n_1h: number;
+  n_24h: number;
+}
+
+export interface AgentsResponse {
+  as_of: string;
+  agents: AgentRow[];
+  status_rules: Record<string, string>;
+  missing: string | null;
+}
+
+export interface LogRow {
+  id: number;
+  ts: string;
+  agent: string;
+  logger: string;
+  level: string;
+  message: string;
+  thread: string | null;
+}
+
+export interface AgentLogResponse {
+  agent: string;
+  ring?: Ring;
+  count?: number;
+  rows: LogRow[] | null;
+  next_before_id: number | null;
+  missing: string | null;
+}
+
+export interface ActivityResponse {
+  filters: Record<string, unknown>;
+  count: number;
+  rows: LogRow[] | null;
+  next_before_id: number | null;
+  missing: string | null;
 }

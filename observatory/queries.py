@@ -36,6 +36,11 @@ KILL_SWITCH_NOTE = (
     "the observatory cannot read it."
 )
 SMALL_SAMPLE_DECISIONS = 100
+
+# Task O3b: windows are counted back from now by default. With anchor="latest"
+# a window ends at the newest row instead, so old data is still shown (with
+# newest_data_at telling the client how old). The default is unchanged.
+ANCHORS = ("latest",)
 WILSON_Z = 1.96
 
 _ROW_LIMIT = 1000
@@ -49,6 +54,18 @@ _PERF_LIMIT = 10000
 
 def _parse_ts(value: Optional[str]) -> Optional[datetime]:
     return datetime.fromisoformat(value) if isinstance(value, str) else None
+
+
+def _newest(*values: Any) -> Optional[datetime]:
+    """The latest of several ISO timestamps (None when there are none)."""
+    found = [ts for ts in (_parse_ts(v) for v in values) if ts is not None]
+    return max(found) if found else None
+
+
+def _window_end(now: datetime, newest: Optional[datetime], anchor: Optional[str]) -> datetime:
+    if anchor is not None and anchor not in ANCHORS:
+        raise ValueError(f"anchor must be one of {ANCHORS}")
+    return newest if anchor == "latest" and newest is not None else now
 
 
 def _num(value: Any) -> Optional[float]:
@@ -202,15 +219,20 @@ def freshness(db: ReadOnlyDB, now: datetime) -> Dict[str, Any]:
 # ==========================================================================
 
 
-def trades(db: ReadOnlyDB, now: datetime, days: int) -> Dict[str, Any]:
-    since = now - timedelta(days=days)
+def trades(db: ReadOnlyDB, now: datetime, days: int, anchor: Optional[str] = None) -> Dict[str, Any]:
+    newest = _newest(
+        (db.one("SELECT max(ts) AS t FROM signals WHERE ts <= %s LIMIT 1", (now,)) or {}).get("t"),
+        (db.one("SELECT max(created_at) AS t FROM positions WHERE created_at <= %s LIMIT 1", (now,)) or {}).get("t"),
+    )
+    end = _window_end(now, newest, anchor)
+    since = end - timedelta(days=days)
     swing_rows = db.rows(
         "SELECT id, ts, symbol, direction, grade, confidence, status, lots, prices, "
         "filled_at, outcome_ts, outcome_r, mae_r, mfe_r, left(thesis, 300) AS thesis, "
         "market_snapshot->>'doctrine_bias' AS doctrine_bias, "
         "market_snapshot->>'risk_multiplier' AS doctrine_risk_multiplier "
         "FROM signals WHERE ts >= %s AND ts <= %s ORDER BY ts DESC, id DESC LIMIT %s",
-        (since, now, _ROW_LIMIT),
+        (since, end, _ROW_LIMIT),
     )
     swing = []
     for row in swing_rows:
@@ -229,12 +251,14 @@ def trades(db: ReadOnlyDB, now: datetime, days: int) -> Dict[str, Any]:
         "tp1_px, tp2_px, state, opened_at, closed_at, realized_pnl_usd, close_reason, created_at "
         "FROM positions WHERE created_at >= %s AND created_at <= %s "
         "ORDER BY created_at DESC, id DESC LIMIT %s",
-        (since, now, _ROW_LIMIT),
+        (since, end, _ROW_LIMIT),
     )
     return {
         "window_days": days,
         "since": since.isoformat(),
-        "until": now.isoformat(),
+        "until": end.isoformat(),
+        "anchor": anchor or "now",
+        "newest_data_at": newest.isoformat() if newest else None,
         "swing": {
             "book": "swing: analyst signals managed by the paper engine (signals table)",
             "count": len(swing),
@@ -344,16 +368,32 @@ def trace_signal(db: ReadOnlyDB, signal_id: int) -> Optional[Dict[str, Any]]:
 # ==========================================================================
 
 
-def candles(db: ReadOnlyDB, now: datetime, tf: str, days: int, symbol: str = DEFAULT_SYMBOL) -> Dict[str, Any]:
+def candles(
+    db: ReadOnlyDB, now: datetime, tf: str, days: int, symbol: str = DEFAULT_SYMBOL, anchor: Optional[str] = None
+) -> Dict[str, Any]:
     if tf not in TIMEFRAMES:
         raise ValueError(f"tf must be one of {TIMEFRAMES}")
-    since = now - timedelta(days=days)
+    newest = _newest((db.one(
+        "SELECT max(ts) AS t FROM candles WHERE symbol = %s AND timeframe = %s AND ts <= %s LIMIT 1",
+        (symbol, tf, now),
+    ) or {}).get("t"))
+    end = _window_end(now, newest, anchor)
+    since = end - timedelta(days=days)
     rows = db.rows(
         "SELECT ts, open, high, low, close, volume, is_anomaly FROM candles "
         "WHERE symbol = %s AND timeframe = %s AND ts >= %s AND ts <= %s ORDER BY ts LIMIT 5000",
-        (symbol, tf, since, now),
+        (symbol, tf, since, end),
     )
-    return {"symbol": symbol, "tf": tf, "since": since.isoformat(), "count": len(rows), "candles": rows}
+    return {
+        "symbol": symbol,
+        "tf": tf,
+        "since": since.isoformat(),
+        "until": end.isoformat(),
+        "anchor": anchor or "now",
+        "newest_data_at": newest.isoformat() if newest else None,
+        "count": len(rows),
+        "candles": rows,
+    }
 
 
 # ==========================================================================
@@ -410,14 +450,30 @@ def compute_perf(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def perf(db: ReadOnlyDB, now: datetime, window: str, symbol: Optional[str] = None) -> Dict[str, Any]:
+def perf(
+    db: ReadOnlyDB, now: datetime, window: str, symbol: Optional[str] = None, anchor: Optional[str] = None
+) -> Dict[str, Any]:
     if window not in WINDOWS:
         raise ValueError(f"window must be one of {tuple(WINDOWS)}")
+    newest_clauses = ["outcome_r IS NOT NULL", "outcome_ts <= %s"]
+    newest_params: List[Any] = [now]
+    if symbol is not None:
+        newest_clauses.append("symbol = %s")
+        newest_params.append(symbol)
+    newest = _newest(
+        (db.one(
+            "SELECT max(outcome_ts) AS t FROM signals WHERE " + " AND ".join(newest_clauses) + " LIMIT 1",
+            tuple(newest_params),
+        ) or {}).get("t"),
+        (db.one("SELECT max(closed_at) AS t FROM positions WHERE closed_at <= %s LIMIT 1", (now,)) or {}).get("t"),
+    )
+    # The window covers closes; anchored, it ends at the newest close.
+    end = _window_end(now, newest, anchor)
     span = WINDOWS[window]
-    since = now - span if span is not None else None
+    since = end - span if span is not None else None
 
     clauses = ["outcome_r IS NOT NULL", "outcome_ts <= %s"]
-    params: List[Any] = [now]
+    params: List[Any] = [end]
     if since is not None:
         clauses.append("outcome_ts >= %s")
         params.append(since)
@@ -432,7 +488,7 @@ def perf(db: ReadOnlyDB, now: datetime, window: str, symbol: Optional[str] = Non
     )
 
     expired_clauses = ["status = 'EXPIRED'", "outcome_ts <= %s"]
-    expired_params: List[Any] = [now]
+    expired_params: List[Any] = [end]
     if since is not None:
         expired_clauses.append("outcome_ts >= %s")
         expired_params.append(since)
@@ -445,7 +501,7 @@ def perf(db: ReadOnlyDB, now: datetime, window: str, symbol: Optional[str] = Non
     )
 
     router_clauses = ["closed_at IS NOT NULL", "closed_at <= %s"]
-    router_params: List[Any] = [now]
+    router_params: List[Any] = [end]
     if since is not None:
         router_clauses.append("closed_at >= %s")
         router_params.append(since)
@@ -461,7 +517,9 @@ def perf(db: ReadOnlyDB, now: datetime, window: str, symbol: Optional[str] = Non
     return {
         "window": window,
         "since": since.isoformat() if since else None,
-        "until": now.isoformat(),
+        "until": end.isoformat(),
+        "anchor": anchor or "now",
+        "newest_data_at": newest.isoformat() if newest else None,
         "swing": {
             **compute_perf(rows),
             "expired_unfilled": expired["n"] if expired else None,

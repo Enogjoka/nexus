@@ -1,80 +1,117 @@
 @import "tailwindcss";
 
-/* NEXUS Observatory — dark trading-desk terminal.
-   Semantic colours are fixed across every screen: profit green, loss red,
-   warning amber, and one colour per ring. */
+/* NEXUS Observatory: design tokens (observatory/web/DESIGN.md).
+   Thirteen colours and no others: Tailwind's default palette is removed, so a
+   utility for any other colour does not exist. */
 @theme {
-  --color-bg: #080b10;
-  --color-panel: #0e1219;
-  --color-panel2: #131923;
-  --color-line: #1d2531;
-  --color-line2: #283243;
-  --color-ink: #e6e9ef;
-  --color-muted: #8f98a8;
-  --color-faint: #5d6778;
+  --color-*: initial;
+  --color-vault: #1b2230;
+  --color-ledger: #232c3d;
+  --color-hairline: #34405a;
+  --color-parchment: #e9e4d8;
+  --color-ash: #9aa3b5;
+  --color-gold: #d9b45a;
+  --color-profit: #5fbf8f;
+  --color-loss: #e0645a;
+  --color-caution: #e8913a;
+  --color-ring0: #c77ddb;
+  --color-ring1: #5aa9e6;
+  --color-ring2: #8f9bff;
+  --color-ring3: #59c2b0;
+  --color-transparent: transparent;
 
-  --color-profit: #22c55e;
-  --color-loss: #ef4444;
-  --color-warn: #f59e0b;
-  --color-flat: #9ca3af;
-  --color-entry: #e6e9ef;
+  --font-*: initial;
+  --font-sans: "Barlow", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-figure: "Barlow Condensed", "Barlow", system-ui, sans-serif;
 
-  --color-ring0: #f472b6;
-  --color-ring1: #38bdf8;
-  --color-ring2: #a78bfa;
-  --color-ring3: #2dd4bf;
+  /* The scale: 12 / 14 / 16 / 20 / 28 / 44, and nothing between. */
+  --text-*: initial;
+  --text-12: 12px;
+  --text-12--line-height: 16px;
+  --text-14: 14px;
+  --text-14--line-height: 20px;
+  --text-16: 16px;
+  --text-16--line-height: 24px;
+  --text-20: 20px;
+  --text-20--line-height: 28px;
+  --text-28: 28px;
+  --text-28--line-height: 34px;
+  --text-44: 44px;
+  --text-44--line-height: 48px;
+}
 
-  --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
-
-  --animate-node-pulse: node-pulse 1.6s ease-out infinite;
-  --animate-blink: blink 1.4s ease-in-out infinite;
-
-  @keyframes node-pulse {
-    0% { transform: scale(1); opacity: 0.75; }
-    100% { transform: scale(2.4); opacity: 0; }
-  }
-  @keyframes blink {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.35; }
-  }
+/* The same tokens as plain variables, for SVG and inline styles. */
+:root {
+  --vault: #1b2230;
+  --ledger: #232c3d;
+  --hairline: #34405a;
+  --parchment: #e9e4d8;
+  --ash: #9aa3b5;
+  --fine-gold: #d9b45a;
+  --profit: #5fbf8f;
+  --loss: #e0645a;
+  --caution: #e8913a;
+  --ring0: #c77ddb;
+  --ring1: #5aa9e6;
+  --ring2: #8f9bff;
+  --ring3: #59c2b0;
+  color-scheme: dark;
 }
 
 html {
-  background: var(--color-bg);
-  color-scheme: dark;
+  background: var(--vault);
   -webkit-text-size-adjust: 100%;
+  /* Focused elements must not hide under the sticky strip or the tab bar. */
+  scroll-padding-top: 96px;
+  scroll-padding-bottom: calc(64px + env(safe-area-inset-bottom));
+}
+@media (min-width: 768px) {
+  html {
+    scroll-padding-top: 140px;
+    scroll-padding-bottom: 16px;
+  }
 }
 
 body {
-  background: var(--color-bg);
-  color: var(--color-ink);
+  background: var(--vault);
+  color: var(--parchment);
   font-family: var(--font-sans);
-  /* Tabular numerals everywhere: columns of prices and R line up. */
+  font-size: 14px;
+  line-height: 20px;
   font-variant-numeric: tabular-nums;
-  font-feature-settings: "tnum" 1, "cv11" 1;
   -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
 }
 
-.num {
-  font-family: var(--font-mono);
+.figure {
+  font-family: var(--font-figure);
   font-variant-numeric: tabular-nums;
-  letter-spacing: -0.01em;
 }
 
-/* Thin, quiet scrollbars for dense panels. */
-.scroll-thin {
-  scrollbar-width: thin;
-  scrollbar-color: var(--color-line2) transparent;
+/* Visible focus on everything interactive. */
+:focus-visible {
+  outline: 2px solid var(--parchment);
+  outline-offset: 2px;
 }
 
+::selection {
+  background: var(--fine-gold);
+  color: var(--vault);
+}
+
+/* <details> lines: a plain "Details" toggle, no browser triangle. */
+summary {
+  cursor: pointer;
+  list-style: none;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+
+/* The one motion: a live event travelling along a connector. Nothing else
+   animates, and with reduced motion nothing moves at all. */
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+  .travel {
+    display: none;
   }
 }

@@ -1,84 +1,12 @@
-// Pure logic behind every status the app shows. No React, no DOM, no clock of
+// Pure rules behind every status the app shows. No React, no DOM, no clock of
 // its own: every function takes `nowMs`, so each rule is unit-tested
 // (lib/logic.test.ts) and the screens only render what these return.
 
+import { durationWords, fmtDayTime, parseMs } from "./format";
 import type { RouterRow, SwingRow } from "./types";
 
 // --------------------------------------------------------------------------
-// time formatting (all times in the app are UTC, labelled as such)
-// --------------------------------------------------------------------------
-
-export function parseMs(iso: string | null | undefined): number | null {
-  if (!iso) return null;
-  const ms = Date.parse(iso);
-  return Number.isFinite(ms) ? ms : null;
-}
-
-const pad = (n: number) => String(n).padStart(2, "0");
-
-/** "09-25 11:53" (UTC). */
-export function fmtStamp(iso: string | null | undefined): string {
-  const ms = parseMs(iso);
-  if (ms === null) return "—";
-  const d = new Date(ms);
-  return `${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
-}
-
-/** "11:53:08" (UTC). */
-export function fmtClock(iso: string | null | undefined): string {
-  const ms = parseMs(iso);
-  if (ms === null) return "—";
-  const d = new Date(ms);
-  return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
-}
-
-/** A compact, human duration: 45s · 3m 12s · 4h 05m · 2d 03h. */
-export function fmtDuration(totalSeconds: number): string {
-  const s = Math.max(0, Math.floor(totalSeconds));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${pad(s % 60)}s`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ${pad(m % 60)}m`;
-  const d = Math.floor(h / 24);
-  return `${d}d ${pad(h % 24)}h`;
-}
-
-export function ago(iso: string | null | undefined, nowMs: number): string | null {
-  const ms = parseMs(iso);
-  return ms === null ? null : `${fmtDuration((nowMs - ms) / 1000)} ago`;
-}
-
-// --------------------------------------------------------------------------
-// numbers
-// --------------------------------------------------------------------------
-
-const MINUS = "−";
-
-/** +1.25R · −1.00R · 0.00R · — (no value). Never invents a number. */
-export function formatR(r: number | null | undefined): string {
-  if (r === null || r === undefined || !Number.isFinite(r)) return "—";
-  const rounded = Math.round(r * 100) / 100;
-  if (rounded === 0) return "0.00R";
-  return `${rounded > 0 ? "+" : MINUS}${Math.abs(rounded).toFixed(2)}R`;
-}
-
-export function rTone(r: number | null | undefined): "profit" | "loss" | "flat" | "none" {
-  if (r === null || r === undefined || !Number.isFinite(r)) return "none";
-  const rounded = Math.round(r * 100) / 100;
-  return rounded > 0 ? "profit" : rounded < 0 ? "loss" : "flat";
-}
-
-export function formatPrice(p: number | null | undefined, digits = 2): string {
-  return p === null || p === undefined || !Number.isFinite(p) ? "—" : p.toFixed(digits);
-}
-
-export function formatPct(x: number | null | undefined, digits = 1): string {
-  return x === null || x === undefined || !Number.isFinite(x) ? "—" : `${(x * 100).toFixed(digits)}%`;
-}
-
-// --------------------------------------------------------------------------
-// staleness — the red banner
+// staleness: the red outline chip and its one sentence
 // --------------------------------------------------------------------------
 
 export const HEARTBEAT_STALE_S = 90;
@@ -90,14 +18,15 @@ export interface Staleness {
   reason: StaleReason | null;
   /** When the last good data arrived (ms), if known. */
   lastGoodMs: number | null;
-  message: string | null;
+  /** One plain sentence for the operator. */
+  sentence: string | null;
 }
 
 /**
- * Stale when the API is unreachable (last request failed, or no success for
- * longer than the threshold), when the trading process has never written a
- * heartbeat, or when its newest heartbeat is older than the threshold.
- * Before the first response arrives nothing is claimed either way.
+ * Stale when the API is unreachable (the last request failed, or nothing has
+ * succeeded for longer than the threshold), when the trading process has never
+ * written a heartbeat, or when its newest heartbeat is older than the
+ * threshold. Before the first answer arrives nothing is claimed either way.
  */
 export function computeStaleness(input: {
   nowMs: number;
@@ -114,14 +43,14 @@ export function computeStaleness(input: {
       stale: true,
       reason: "api_unreachable",
       lastGoodMs: lastApiOkMs,
-      message:
+      sentence:
         lastApiOkMs === null
-          ? "API unreachable — no data received yet"
-          : `API unreachable — last good data ${fmtDuration((nowMs - lastApiOkMs) / 1000)} ago`,
+          ? "The observatory cannot reach its API, and no data has arrived yet."
+          : `The observatory cannot reach its API. The last good data arrived ${durationWords((nowMs - lastApiOkMs) / 1000)} ago.`,
     };
   }
   if (lastApiOkMs === null) {
-    return { stale: false, reason: null, lastGoodMs: null, message: null };
+    return { stale: false, reason: null, lastGoodMs: null, sentence: null };
   }
   const heartbeatMs = parseMs(input.heartbeatTs);
   if (heartbeatMs === null) {
@@ -129,7 +58,7 @@ export function computeStaleness(input: {
       stale: true,
       reason: "no_heartbeat",
       lastGoodMs: null,
-      message: "No heartbeat from the trading process — its health is unknown",
+      sentence: "The trading process has never written a heartbeat here, so its health is unknown.",
     };
   }
   if (nowMs - heartbeatMs > threshold) {
@@ -137,14 +66,14 @@ export function computeStaleness(input: {
       stale: true,
       reason: "heartbeat_old",
       lastGoodMs: heartbeatMs,
-      message: `Trading process silent — last heartbeat ${fmtDuration((nowMs - heartbeatMs) / 1000)} ago`,
+      sentence: `No heartbeat for ${durationWords((nowMs - heartbeatMs) / 1000)}. What you see is the desk as it was on ${fmtDayTime(input.heartbeatTs)}.`,
     };
   }
-  return { stale: false, reason: null, lastGoodMs: heartbeatMs, message: null };
+  return { stale: false, reason: null, lastGoodMs: heartbeatMs, sentence: null };
 }
 
 // --------------------------------------------------------------------------
-// AI status light
+// AI light
 // --------------------------------------------------------------------------
 
 export const AI_GREEN_MAX_S = 30 * 60;
@@ -165,50 +94,58 @@ export interface AiLight {
  */
 export function aiLight(heartbeatPresent: boolean, modelOkAt: string | null | undefined, nowMs: number): AiLight {
   if (!heartbeatPresent) {
-    return { level: "unknown", ageS: null, label: "AI status unknown — no heartbeat" };
+    return { level: "unknown", ageS: null, label: "AI status unknown: no heartbeat" };
   }
   const okMs = parseMs(modelOkAt);
   if (okMs === null) {
-    return { level: "red", ageS: null, label: "No successful AI call recorded" };
+    return { level: "red", ageS: null, label: "No AI answer recorded" };
   }
   const ageS = Math.max(0, (nowMs - okMs) / 1000);
   const level: AiLevel = ageS < AI_GREEN_MAX_S ? "green" : ageS < AI_AMBER_MAX_S ? "amber" : "red";
-  return { level, ageS, label: `Last successful AI call ${fmtDuration(ageS)} ago` };
+  // model_ok_at is the last SUCCESSFUL call, so "answer", not "call": the desk
+  // may well be calling (and failing) every 15 minutes.
+  return { level, ageS, label: ageS < 45 ? "Last AI answer just now" : `Last AI answer ${durationWords(ageS)} ago` };
 }
 
 // --------------------------------------------------------------------------
-// doctrine expiry countdown
+// doctrine review: the thin progress bar
 // --------------------------------------------------------------------------
 
 export interface Expiry {
   expired: boolean;
   remainingS: number | null;
+  /** 0..1 of the review horizon already used; 1 once expired. */
+  elapsed: number | null;
   text: string;
 }
 
-/** "12:04" / "1:02:09" while live; "EXPIRED 23h 28m ago" once past. */
-export function expiry(expiresAt: string | null | undefined, nowMs: number): Expiry {
+/** "Review due in 12 min" while live; "Expired 3 days ago" once past. */
+export function expiry(
+  issuedAt: string | null | undefined,
+  expiresAt: string | null | undefined,
+  nowMs: number,
+): Expiry {
   const endMs = parseMs(expiresAt);
-  if (endMs === null) return { expired: false, remainingS: null, text: "—" };
+  const startMs = parseMs(issuedAt);
+  if (endMs === null) return { expired: false, remainingS: null, elapsed: null, text: "No review time set" };
   const remainingS = Math.floor((endMs - nowMs) / 1000);
+  const span = startMs !== null && endMs > startMs ? endMs - startMs : null;
+  const elapsed = span === null ? null : Math.min(1, Math.max(0, (nowMs - (startMs as number)) / span));
   if (remainingS < 0) {
-    return { expired: true, remainingS, text: `EXPIRED ${fmtDuration(-remainingS)} ago` };
+    return { expired: true, remainingS, elapsed: 1, text: `Expired ${durationWords(-remainingS)} ago` };
   }
-  const h = Math.floor(remainingS / 3600);
-  const m = Math.floor((remainingS % 3600) / 60);
-  const s = remainingS % 60;
-  return { expired: false, remainingS, text: h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}` };
+  return { expired: false, remainingS, elapsed, text: `Review due in ${durationWords(remainingS)}` };
 }
 
 // --------------------------------------------------------------------------
-// sensor freshness (Agents screen)
+// sensor freshness (from the heartbeat's sensors map)
 // --------------------------------------------------------------------------
 
-// How old each sensor's freshest row may be before its node turns amber.
-// Cadences from the trading code: price every 300 s (candle ts is the bar
-// OPEN, so an H1 candle is up to ~65 min old when healthy); state vector
-// hourly; FRED is daily and skips weekends; COT is weekly; the calendar
-// polls every 4 h; news polls continuously.
+// How old each sensor's freshest row may be before it reads as stale.
+// Cadences from the trading code: price every 300 s (a candle's ts is the bar
+// OPEN, so a healthy H1 candle is up to ~65 min old); state vector hourly;
+// FRED is daily and skips weekends; COT is weekly; the calendar polls every
+// 4 h; news polls continuously.
 export const SENSOR_STALE_S: Record<string, number> = {
   candles: 2 * 3600,
   state_vectors: 2 * 3600,
@@ -268,9 +205,13 @@ export interface MarkerCluster {
 
 const EXIT_TONE: Record<string, ExitTone> = { STOPPED: "stop", BE: "be", TP2: "tp" };
 
-function routerExitTone(pnl: number | null): ExitTone {
-  if (pnl === null || !Number.isFinite(pnl) || pnl === 0) return "flat";
-  return pnl > 0 ? "tp" : "stop";
+// Router closes by the reason the position engine recorded (STOP, TP2,
+// EOW_FLAT), not by the sign of the P&L: a week-end flatten at a loss is not
+// a stop.
+const ROUTER_EXIT_TONE: Record<string, ExitTone> = { STOP: "stop", TP2: "tp" };
+
+function routerExitTone(reason: string | null): ExitTone {
+  return (reason && ROUTER_EXIT_TONE[reason]) || "flat";
 }
 
 /**
@@ -316,7 +257,8 @@ export function clusterMarkers(
   for (const row of router) {
     const direction = row.direction ?? "?";
     if (row.opened_at) add(row.opened_at, "entry", "router", direction, null, row.id);
-    if (row.closed_at) add(row.closed_at, "exit", "router", direction, routerExitTone(row.realized_pnl_usd), row.id);
+    // A FAILED order also gets closed_at, but it never traded: no exit marker.
+    if (row.closed_at && row.state === "CLOSED") add(row.closed_at, "exit", "router", direction, routerExitTone(row.close_reason), row.id);
   }
   return [...groups.values()].sort(
     (a, b) => a.time - b.time || (a.kind === b.kind ? 0 : a.kind === "entry" ? -1 : 1),

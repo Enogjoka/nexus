@@ -1,99 +1,127 @@
 "use client";
 
-import { Activity, CandlestickChart, GitBranch, HeartPulse, LayoutDashboard, LineChart, Orbit, type LucideIcon } from "lucide-react";
+import { Activity, CandlestickChart, GitBranch, HeartPulse, LayoutDashboard, LineChart, LogOut, Workflow, type LucideIcon } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+
+import { forgetToken } from "@/lib/token";
 
 interface Item {
   href: string;
   label: string;
   icon: LucideIcon;
-  soon?: boolean;
 }
 
-const ITEMS: Item[] = [
+export const SCREENS: Item[] = [
   { href: "/", label: "Command", icon: LayoutDashboard },
-  { href: "/agents", label: "Agents", icon: Orbit },
+  { href: "/agents", label: "Agents", icon: Workflow },
+  { href: "/activity", label: "Activity", icon: Activity },
   { href: "/trades", label: "Trades", icon: CandlestickChart },
-  { href: "#", label: "Trace", icon: GitBranch, soon: true },
-  { href: "#", label: "Performance", icon: LineChart, soon: true },
-  { href: "#", label: "Health", icon: HeartPulse, soon: true },
 ];
+
+const SOON: Item[] = [
+  { href: "#", label: "Trace", icon: GitBranch },
+  { href: "#", label: "Performance", icon: LineChart },
+  { href: "#", label: "Health", icon: HeartPulse },
+];
+
+// Links do not prefetch: with a static export, Next first probes each page
+// with a HEAD request, which this read-only server does not answer (it serves
+// GET only), so prefetching would fail and retry every 10 seconds.
 
 function isActive(pathname: string, href: string): boolean {
   if (href === "/") return pathname === "/";
   return pathname === href || pathname.startsWith(`${href}/`);
 }
 
-export default function Nav({ variant }: { variant: "side" | "bottom" }) {
-  const pathname = usePathname() ?? "/";
+export function confirmForget() {
+  if (window.confirm("Forget the observatory token on this device?")) forgetToken();
+}
 
-  if (variant === "side") {
-    return (
-      <aside className="sticky top-0 hidden h-dvh w-52 shrink-0 flex-col border-r border-line bg-panel md:flex">
-        <div className="flex items-center gap-2.5 px-4 py-4">
-          <Activity className="size-5 text-ring2" aria-hidden />
-          <div className="leading-tight">
-            <div className="text-sm font-semibold tracking-wide">NEXUS</div>
-            <div className="text-[10px] uppercase tracking-[0.18em] text-faint">Observatory</div>
-          </div>
-        </div>
-        <nav className="flex flex-col gap-0.5 px-2" aria-label="Main">
-          {ITEMS.map((item) =>
-            item.soon ? (
-              <span
-                key={item.label}
-                aria-disabled="true"
-                className="flex cursor-not-allowed items-center gap-2.5 rounded-md px-3 py-2 text-sm text-faint/70"
-              >
-                <item.icon className="size-4" aria-hidden />
-                {item.label}
-                <span className="ml-auto rounded border border-line px-1.5 py-px text-[9px] uppercase tracking-wider">
-                  soon
-                </span>
-              </span>
-            ) : (
-              <Link
-                key={item.label}
+/** Desktop: a slim 72px rail, icon above label. The active screen is fine-gold. */
+export function Rail() {
+  const pathname = usePathname() ?? "/";
+  return (
+    <nav aria-label="Screens" className="fixed inset-y-0 left-0 z-30 hidden w-[72px] flex-col items-stretch border-r border-hairline bg-vault md:flex">
+      <div className="py-4 text-center text-14 font-semibold text-parchment">Nexus</div>
+      <ul className="flex flex-col gap-1 px-1.5">
+        {SCREENS.map((item) => {
+          const active = isActive(pathname, item.href);
+          return (
+            <li key={item.label}>
+              <Link prefetch={false}
                 href={item.href}
-                className={`flex items-center gap-2.5 rounded-md px-3 py-2 text-sm transition ${
-                  isActive(pathname, item.href) ? "bg-panel2 text-ink" : "text-muted hover:bg-panel2/60 hover:text-ink"
+                aria-current={active ? "page" : undefined}
+                className={`flex flex-col items-center gap-1 rounded-md py-2.5 text-12 ${
+                  active ? "bg-ledger text-gold" : "text-ash hover:text-parchment"
                 }`}
               >
-                <item.icon className="size-4" aria-hidden />
+                <item.icon className="size-5" aria-hidden />
                 {item.label}
               </Link>
-            ),
-          )}
-        </nav>
-        <p className="mt-auto px-4 py-4 text-[10px] leading-relaxed text-faint">All times UTC · read-only</p>
-      </aside>
-    );
-  }
+            </li>
+          );
+        })}
+      </ul>
+      <p className="mt-6 px-1 text-center text-12 text-ash">Soon</p>
+      <ul className="mt-1 flex flex-col gap-1 px-1.5" aria-label="Coming soon">
+        {SOON.map((item) => (
+          <li key={item.label}>
+            <span aria-disabled="true" title={`${item.label}: coming soon`} className="flex cursor-not-allowed flex-col items-center gap-1 py-2 text-12 text-ash/50">
+              <item.icon className="size-4" aria-hidden />
+              {item.label}
+            </span>
+          </li>
+        ))}
+      </ul>
+      <button
+        type="button"
+        onClick={confirmForget}
+        className="mt-auto mb-3 flex flex-col items-center gap-1 rounded-md px-1 py-2 text-12 text-ash hover:text-parchment"
+        title="Remove the access token from this device"
+      >
+        <LogOut className="size-4" aria-hidden />
+        Forget token
+      </button>
+    </nav>
+  );
+}
 
-  const live = ITEMS.filter((i) => !i.soon);
+/** Phones only: the rail is hidden there, so Command carries the forget button. */
+export function ForgetTokenButton() {
+  return (
+    <button
+      type="button"
+      onClick={confirmForget}
+      className="mt-10 min-h-11 rounded-md border border-ash px-4 text-14 text-parchment md:hidden"
+    >
+      Forget the token on this device
+    </button>
+  );
+}
+
+/** Phones: four tabs at the bottom, within thumb reach. */
+export function TabBar() {
+  const pathname = usePathname() ?? "/";
   return (
     <nav
-      aria-label="Main"
-      className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t border-line bg-panel/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden"
+      aria-label="Screens"
+      className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t border-hairline bg-vault pb-[env(safe-area-inset-bottom)] md:hidden"
     >
-      {live.map((item) => {
+      {SCREENS.map((item) => {
         const active = isActive(pathname, item.href);
         return (
-          <Link
+          <Link prefetch={false}
             key={item.label}
             href={item.href}
-            className={`flex flex-col items-center gap-1 py-2.5 text-[11px] ${active ? "text-ink" : "text-muted"}`}
+            aria-current={active ? "page" : undefined}
+            className={`flex min-h-14 flex-col items-center justify-center gap-1 text-12 ${active ? "text-gold" : "text-ash"}`}
           >
-            <item.icon className={`size-5 ${active ? "text-ring2" : ""}`} aria-hidden />
+            <item.icon className="size-5" aria-hidden />
             {item.label}
           </Link>
         );
       })}
-      <span aria-disabled="true" className="flex flex-col items-center gap-1 py-2.5 text-[11px] text-faint/60">
-        <GitBranch className="size-5" aria-hidden />
-        Soon
-      </span>
     </nav>
   );
 }

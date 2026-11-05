@@ -1,12 +1,19 @@
+import type { Metadata } from "next";
 import Link from "next/link";
+
+export const metadata: Metadata = { title: "Not found" };
 
 export default function NotFound() {
   return (
-    <div className="mx-auto max-w-md py-16 text-center">
-      <p className="text-sm text-muted">This page does not exist.</p>
-      <Link href="/" className="mt-3 inline-block text-sm text-ring2 hover:underline">
-        Back to Command
-      </Link>
+    <div className="py-16">
+      <h1 className="text-28 font-semibold text-parchment">This page does not exist.</h1>
+      <p className="mt-2 text-16 text-ash">
+        The observatory has four screens: Command, Agents, Activity and Trades.{" "}
+        <Link prefetch={false} href="/" className="text-parchment underline">
+          Go to Command
+        </Link>
+        .
+      </p>
     </div>
   );
 }

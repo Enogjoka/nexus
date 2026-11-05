@@ -1,5 +1,5 @@
 // Generates the PWA icons into public/ with no image dependencies: four
-// concentric ring arcs in the ring colours on the terminal background.
+// concentric ring arcs in the ring colours on the vault background.
 // Run: npm run icons   (the output is committed; the build does not run this)
 import { deflateSync } from "node:zlib";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -8,13 +8,15 @@ import { fileURLToPath } from "node:url";
 
 const OUT = join(dirname(fileURLToPath(import.meta.url)), "..", "public");
 
-const BG = [8, 11, 16];
+// The design tokens (DESIGN.md): vault background, ring colours, a fine-gold core.
+const BG = [0x1b, 0x22, 0x30];
 const RING_COLORS = [
-  [244, 114, 182], // ring 0
-  [56, 189, 248], // ring 1
-  [167, 139, 250], // ring 2
-  [45, 212, 191], // ring 3
+  [0xc7, 0x7d, 0xdb], // ring 0
+  [0x5a, 0xa9, 0xe6], // ring 1
+  [0x8f, 0x9b, 0xff], // ring 2
+  [0x59, 0xc2, 0xb0], // ring 3
 ];
+const CORE = [0xd9, 0xb4, 0x5a];
 
 // ---- PNG encoding -----------------------------------------------------------
 const CRC_TABLE = new Uint32Array(256).map((_, n) => {
@@ -91,7 +93,7 @@ function draw(size, { scale = 1, rounded = true } = {}) {
               if (delta > 0.9) col = RING_COLORS[i]; // leave a 0.9 rad gap per ring
             }
           }
-          if (d <= width * 0.55) col = [230, 233, 239]; // the core
+          if (d <= width * 0.55) col = CORE; // the core
           r += col[0]; g += col[1]; b += col[2]; a += 255;
         }
       }

@@ -1067,3 +1067,87 @@ def test_supervisor_heartbeat_events_share_the_supervisor_ring():
     row = {"id": 1, "ts": "2026-10-30T12:00:00+00:00", "stage": "PAPER", "alive": 10, "registered": 6,
            "dead": 0, "doctrine_bias": "FLAT", "doctrine_source": "FABLE", "sensors": {}}
     assert projector._normalize("ops_heartbeats", row)["ring"] == queries.AGENT_RING["Supervisor"] == 0
+
+
+# ==========================================================================
+# Task O3b — anchor=latest: windows that end at the newest row
+# ==========================================================================
+
+O3B = "TST_O3B"
+
+
+def test_candles_anchor_latest_shows_old_data_and_says_how_old(obs_db, seed):
+    newest = datetime(2001, 2, 11, 12, 0, tzinfo=timezone.utc)
+    for hours in (0, 1, 2, 30):  # the last is outside a 1-day window even when anchored
+        seed.add("candles", symbol=O3B, timeframe="1h", ts=newest - timedelta(hours=hours),
+                 open=1.0, high=2.0, low=0.5, close=1.5, volume=1, is_anomaly=False)
+    now = datetime(2001, 3, 1, tzinfo=timezone.utc)  # weeks after the newest candle
+
+    default = queries.candles(obs_db, now, "1h", 1, symbol=O3B)
+    assert default["count"] == 0  # unchanged default: counted back from now
+    assert default["anchor"] == "now" and default["until"] == now.isoformat()
+    assert default["newest_data_at"] == newest.isoformat()
+
+    latest = queries.candles(obs_db, now, "1h", 1, symbol=O3B, anchor="latest")
+    assert latest["count"] == 3
+    assert latest["until"] == newest.isoformat() and latest["anchor"] == "latest"
+    assert latest["candles"][-1]["ts"] == newest.isoformat()
+
+
+def test_trades_anchor_latest_ends_the_window_at_the_newest_signal(obs_db, seed):
+    newest = datetime(2001, 9, 2, 8, 0, tzinfo=timezone.utc)
+    ids = [_signal(seed, newest - timedelta(hours=h), symbol=O3B) for h in (0, 5)]
+    now = datetime(2001, 9, 10, tzinfo=timezone.utc)
+
+    default = queries.trades(obs_db, now, 1)
+    assert default["swing"]["count"] == 0 and default["newest_data_at"] == newest.isoformat()
+    latest = queries.trades(obs_db, now, 1, anchor="latest")
+    assert sorted(r["id"] for r in latest["swing"]["rows"]) == sorted(ids)
+    assert latest["until"] == newest.isoformat()
+
+
+def test_perf_anchor_latest_ends_the_window_at_the_newest_close(obs_db, seed):
+    close = datetime(2001, 10, 5, 3, 0, tzinfo=timezone.utc)
+    bar = close - timedelta(hours=6)
+    _signal(seed, bar - timedelta(minutes=20), direction="SHORT", status="TP2", symbol=O3B,
+            filled_at=bar, outcome_r=3.0, outcome_ts=close)
+    _signal(seed, bar - timedelta(minutes=50), direction="SHORT", status="STOPPED", symbol=O3B,
+            filled_at=bar, outcome_r=-1.0, outcome_ts=close - timedelta(hours=1))
+    now = datetime(2001, 10, 20, tzinfo=timezone.utc)
+
+    default = queries.perf(obs_db, now, "day", symbol=O3B)
+    assert default["swing"]["rows"]["n"] == 0 and default["newest_data_at"] == close.isoformat()
+    latest = queries.perf(obs_db, now, "day", symbol=O3B, anchor="latest")
+    assert (latest["swing"]["rows"]["n"], latest["swing"]["decisions"]["n"]) == (2, 1)
+    assert latest["swing"]["rows"]["r_sum"] == pytest.approx(2.0)
+    assert latest["until"] == close.isoformat()
+
+
+def test_anchor_on_the_api_is_optional_and_validated(obs_db):
+    client = TestClient(build_app(SETTINGS, db=obs_db, projector=Projector(obs_db), start_projector=False))
+    for path in ("/api/v1/candles?tf=1h&days=2", "/api/v1/trades?days=2", "/api/v1/perf?window=day"):
+        plain = client.get(path, headers=AUTH)
+        assert plain.status_code == 200 and plain.json()["anchor"] == "now" and "newest_data_at" in plain.json()
+        anchored = client.get(f"{path}&anchor=latest", headers=AUTH)
+        assert anchored.status_code == 200 and anchored.json()["anchor"] == "latest"
+        assert client.get(f"{path}&anchor=oldest", headers=AUTH).status_code == 422
+        assert client.get(f"{path}&anchor=latest").status_code == 401
+
+
+def test_anchoring_queries_are_bounded_selects(obs_db):
+    db = RecordingDB(obs_db)
+    now = datetime.now(timezone.utc)
+    queries.candles(db, now, "4h", 3, anchor="latest")
+    queries.trades(db, now, 3, anchor="latest")
+    queries.perf(db, now, "week", anchor="latest")
+    for sql in db.statements:
+        assert sql.lstrip().upper().startswith("SELECT") and re.search(r"\bLIMIT\b", sql), sql
+
+
+def test_the_activity_screen_is_served_like_the_others():
+    client = _static_client()
+    response = client.get("/activity")
+    assert response.status_code == 200 and response.headers["content-type"].startswith("text/html")
+    assert response.headers["cache-control"] == "no-store"
+    assert (STATIC / "activity.html").is_file()
+    assert client.get("/api/v1/activity").status_code == 401  # the shell never shadows the API

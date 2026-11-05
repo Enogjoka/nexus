@@ -1,11 +1,9 @@
-"use client";
+import type { Metadata } from "next";
 
-import RingMap from "@/components/RingMap";
+import AgentFlow from "@/components/agents";
+
+export const metadata: Metadata = { title: "Agents" };
 
 export default function AgentsPage() {
-  return (
-    <div className="mx-auto max-w-7xl">
-      <RingMap />
-    </div>
-  );
+  return <AgentFlow />;
 }

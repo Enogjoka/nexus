@@ -4,10 +4,12 @@ The Observatory API — GET only, bearer-token auth, no write path anywhere.
     GET /api/v1/health                 no auth: ok + projector lag
     GET /api/v1/state
     GET /api/v1/events?since_id=&ring=&severity=&limit=
-    GET /api/v1/trades?days=
+    GET /api/v1/trades?days=&anchor=latest
     GET /api/v1/trace/signal/{id}
-    GET /api/v1/candles?tf=&days=
-    GET /api/v1/perf?window=day|week|all
+    GET /api/v1/candles?tf=&days=&anchor=latest
+    GET /api/v1/perf?window=day|week|all&anchor=latest
+                                       anchor=latest ends the window at the newest row
+                                       (default: now); every answer has newest_data_at
     GET /api/v1/heartbeats?minutes=
     GET /api/v1/agents                 every agent, silent ones included (Task O2b)
     GET /api/v1/agents/{agent}/log?limit=&before_id=
@@ -235,8 +237,8 @@ def build_app(
         }
 
     @api.get("/trades")
-    def trades(days: int = Query(7, ge=1, le=90)):
-        return queries.trades(db, clock(), days)
+    def trades(days: int = Query(7, ge=1, le=90), anchor: Optional[Literal[queries.ANCHORS]] = Query(None)):
+        return queries.trades(db, clock(), days, anchor=anchor)
 
     @api.get("/trace/signal/{signal_id}")
     def trace_signal(signal_id: int):
@@ -246,12 +248,19 @@ def build_app(
         return found
 
     @api.get("/candles")
-    def candles(tf: Literal[queries.TIMEFRAMES] = Query("1h"), days: int = Query(7, ge=1, le=365)):
-        return queries.candles(db, clock(), tf, days)
+    def candles(
+        tf: Literal[queries.TIMEFRAMES] = Query("1h"),
+        days: int = Query(7, ge=1, le=365),
+        anchor: Optional[Literal[queries.ANCHORS]] = Query(None),
+    ):
+        return queries.candles(db, clock(), tf, days, anchor=anchor)
 
     @api.get("/perf")
-    def perf(window: Literal[tuple(queries.WINDOWS)] = Query("all")):
-        return queries.perf(db, clock(), window)
+    def perf(
+        window: Literal[tuple(queries.WINDOWS)] = Query("all"),
+        anchor: Optional[Literal[queries.ANCHORS]] = Query(None),
+    ):
+        return queries.perf(db, clock(), window, anchor=anchor)
 
     @api.get("/heartbeats")
     def heartbeats(minutes: int = Query(60, ge=1, le=1440)):
