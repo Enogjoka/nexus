@@ -25,9 +25,8 @@ const SOON: Item[] = [
   { href: "#", label: "Health", icon: HeartPulse },
 ];
 
-// Links do not prefetch: with a static export, Next first probes each page
-// with a HEAD request, which this read-only server does not answer (it serves
-// GET only), so prefetching would fail and retry every 10 seconds.
+// Links do not prefetch: four small screens do not need it, and a quiet,
+// read-only desk should not make requests nobody asked for.
 
 function isActive(pathname: string, href: string): boolean {
   if (href === "/") return pathname === "/";

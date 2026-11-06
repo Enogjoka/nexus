@@ -37,8 +37,15 @@ export async function apiGet<T>(path: string, token: string): Promise<T> {
   return (await response.json()) as T;
 }
 
-export function eventsSocketUrl(token: string, sinceId: number): string {
+/** A fresh one-time ticket for the event WebSocket; only this call needs the token. */
+export async function fetchWsTicket(token: string): Promise<string> {
+  const { ticket } = await apiGet<{ ticket: string; expires_in: number }>("/api/v1/ws-ticket", token);
+  return ticket;
+}
+
+/** The token never goes in this URL: a URL ends up in logs. The ticket is good once. */
+export function eventsSocketUrl(ticket: string, sinceId: number): string {
   const scheme = window.location.protocol === "https:" ? "wss" : "ws";
-  const params = new URLSearchParams({ since_id: String(sinceId), token });
+  const params = new URLSearchParams({ since_id: String(sinceId), ticket });
   return `${scheme}://${window.location.host}/ws/events?${params.toString()}`;
 }

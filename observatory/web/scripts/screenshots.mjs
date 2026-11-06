@@ -33,9 +33,9 @@ const VIEWPORTS = [
   { width: 390, height: 844, scale: 2 },
 ];
 
-// Page-sourced text can carry the token: Chromium logs a failed WebSocket as
-// "WebSocket connection to '...?token=...' failed". Redact before keeping it.
-const redact = (text) => String(text).split(token).join("[token]").replace(/token=[^&'"\s]*/g, "token=[redacted]");
+// Page-sourced text can carry a credential: Chromium logs a failed WebSocket as
+// "WebSocket connection to '...?ticket=...' failed". Redact before keeping it.
+const redact = (text) => String(text).split(token).join("[token]").replace(/(token|ticket)=[^&'"\s]*/g, "$1=[redacted]");
 
 const browser = await chromium.launch();
 const written = [];

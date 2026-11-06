@@ -2,8 +2,9 @@
 
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
-import { ApiError, AuthError, apiGet, eventsSocketUrl } from "./api";
+import { ApiError, AuthError, apiGet, eventsSocketUrl, fetchWsTicket } from "./api";
 import { needsLatest, type WindowShape } from "./anchoring";
+import { runEventStream, type SocketLike } from "./eventStream";
 import { parseMs } from "./format";
 import type {
   AgentsResponse,
@@ -16,7 +17,7 @@ import type {
 } from "./types";
 
 // REST is polled every 10 s; the event feed is a WebSocket with exponential
-// backoff. Nothing is cached across page loads: a reload starts from nothing,
+// backoff, opened with a fresh one-time ticket each time (lib/eventStream.ts). Nothing is cached across page loads: a reload starts from nothing,
 // so stale trading data can never be shown as live.
 
 export const POLL_MS = 10_000;
@@ -171,23 +172,11 @@ function useEventStream(token: string, onAuthFail: () => void) {
   const lastIdRef = useRef(0);
 
   useEffect(() => {
-    let closed = false;
-    let ws: WebSocket | null = null;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    let backoff = BACKOFF_START_MS;
-
-    const scheduleRetry = () => {
-      if (closed) return;
-      setSocket("retrying");
-      retry = setTimeout(connect, backoff);
-      backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
-    };
-
-    // Catch up over REST (detecting a projector restart by its epoch), then
-    // follow the WebSocket from the last id seen.
-    const connect = async () => {
-      if (closed) return;
-      try {
+    let active = true;
+    const stop = runEventStream({
+      // Catch up over REST (detecting a projector restart by its epoch), then
+      // follow the WebSocket from the last id seen.
+      catchUp: async () => {
         const head = await apiGet<EventsResponse>("/api/v1/events?since_id=0&limit=1", token);
         const restarted = epochRef.current !== null && epochRef.current !== head.epoch;
         const known = restarted ? 0 : lastIdRef.current;
@@ -195,28 +184,21 @@ function useEventStream(token: string, onAuthFail: () => void) {
           ? Math.max(0, head.last_event_id - EVENTS_PAGE)
           : known;
         const page = await apiGet<EventsResponse>(`/api/v1/events?since_id=${from}&limit=${EVENTS_PAGE}`, token);
-        if (closed) return;
+        if (!active) return lastIdRef.current;
         epochRef.current = page.epoch;
         setEvents((prev) => mergeEvents(restarted ? [] : prev, page.events));
         lastIdRef.current = Math.max(restarted ? 0 : lastIdRef.current, page.last_event_id);
-      } catch (err) {
-        if (err instanceof AuthError) {
-          onAuthFail();
-          return;
-        }
-        scheduleRetry();
-        return;
-      }
-
-      ws = new WebSocket(eventsSocketUrl(token, lastIdRef.current));
-      ws.onopen = () => {
-        backoff = BACKOFF_START_MS;
-        setSocket("open");
-      };
-      ws.onmessage = (message) => {
+        return lastIdRef.current;
+      },
+      fetchTicket: () => fetchWsTicket(token),
+      socketUrl: eventsSocketUrl,
+      // Handlers typed for what the loop reads; the browser passes the full event.
+      openSocket: (url) => new WebSocket(url) as unknown as SocketLike,
+      onState: setSocket,
+      onMessage: (data) => {
         let event: ObsEvent;
         try {
-          event = JSON.parse(String(message.data)) as ObsEvent;
+          event = JSON.parse(String(data)) as ObsEvent;
         } catch {
           return;
         }
@@ -224,22 +206,14 @@ function useEventStream(token: string, onAuthFail: () => void) {
         lastIdRef.current = event.id;
         setEvents((prev) => mergeEvents(prev, [event]));
         setArrivals((prev) => [...prev.slice(-99), { event, receivedMs: Date.now() }]);
-      };
-      ws.onerror = () => ws?.close();
-      ws.onclose = () => {
-        ws = null;
-        scheduleRetry();
-      };
-    };
-
-    void connect();
+      },
+      onAuthFail,
+      backoffStartMs: BACKOFF_START_MS,
+      backoffMaxMs: BACKOFF_MAX_MS,
+    });
     return () => {
-      closed = true;
-      clearTimeout(retry);
-      if (ws) {
-        ws.onclose = null;
-        ws.close();
-      }
+      active = false;
+      stop();
     };
   }, [token, onAuthFail]);
 

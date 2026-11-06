@@ -6,12 +6,20 @@ Two database identities are used, deliberately:
   * the read-only `observatory` role is the only identity the observatory code
     ever connects as. Tests needing it skip with a pointer to
     ops/dev/local_readonly_roles.sql when the role does not exist.
-No network: the API is exercised through FastAPI's TestClient.
+No network: the API is exercised through FastAPI's TestClient. The log tests of
+Task O2c also run a real uvicorn on loopback, because TestClient never runs
+uvicorn's logging.
 """
 import ast
+import base64
+import contextlib
+import http.client
+import io
 import json
+import logging
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -28,7 +36,8 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from observatory import queries
-from observatory.api import build_app
+from observatory import api as api_module
+from observatory.api import RedactSecrets, WsTickets, build_app, redact_secrets
 from observatory.db import DatabaseUnavailable, ReadOnlyDB, jsonable
 from observatory.events import Projector
 from observatory.settings import MIN_TOKEN_LENGTH, Settings, SettingsError, load_settings
@@ -341,7 +350,7 @@ def _api_paths(app):
     assert direct == ["/api/v1/health"]
     assert paths == [
         "/api/v1/candles", "/api/v1/events", "/api/v1/heartbeats", "/api/v1/perf",
-        "/api/v1/state", "/api/v1/trace/signal/1", "/api/v1/trades",
+        "/api/v1/state", "/api/v1/trace/signal/1", "/api/v1/trades", "/api/v1/ws-ticket",
     ]
     return paths
 
@@ -353,7 +362,7 @@ def test_every_api_route_needs_the_token():
         assert client.get(path).status_code == 401, path
         assert client.get(path, headers={"Authorization": "Bearer wrong-token-" + "y" * 30}).status_code == 401, path
         assert client.get(path, headers={"Authorization": TOKEN}).status_code == 401, path  # no scheme
-        assert client.get(f"{path}?token={TOKEN}").status_code == 401, path  # query token is WS-only
+        assert client.get(f"{path}?token={TOKEN}").status_code == 401, path  # a query token is never accepted
 
 
 def test_health_needs_no_token():
@@ -381,7 +390,7 @@ def test_docs_and_openapi_are_not_served():
         assert client.get(path, headers=AUTH).status_code == 404
 
 
-def test_websocket_needs_the_token():
+def test_websocket_needs_a_ticket():
     projector = Projector(ReadOnlyDB("dbname=never_opened"))
     projector._publish([{"ts": "2026-09-30T00:00:00+00:00", "ring": 2, "agent": "validator",
                          "event_type": "validator_wait", "severity": "warn", "correlation_id": None,
@@ -389,16 +398,21 @@ def test_websocket_needs_the_token():
     app = build_app(SETTINGS, db=ReadOnlyDB("dbname=never_opened"), projector=projector, start_projector=False)
     client = TestClient(app)
 
-    for url, headers in (("/ws/events", {}), ("/ws/events?token=wrong-" + "z" * 30, {})):
+    for url, headers in (
+        ("/ws/events?since_id=0", {}),
+        ("/ws/events?since_id=0&token=wrong-" + "z" * 30, {}),
+        (f"/ws/events?since_id=0&token={TOKEN}", {}),  # the right token no longer opens it
+        ("/ws/events?since_id=0", AUTH),               # nor does the bearer header
+    ):
         with pytest.raises(WebSocketDisconnect) as info:
             with client.websocket_connect(url, headers=headers) as ws:
                 ws.receive_json()
-        assert info.value.code == 1008
+        assert info.value.code == 4401
 
-    with client.websocket_connect(f"/ws/events?since_id=0&token={TOKEN}") as ws:
-        assert ws.receive_json()["summary"] == "RULE0 ENTRY_DRIFT: WAIT"
-    with client.websocket_connect("/ws/events?since_id=0", headers=AUTH) as ws:
-        assert ws.receive_json()["id"] == 1
+    ticket = client.get("/api/v1/ws-ticket", headers=AUTH).json()["ticket"]
+    with client.websocket_connect(f"/ws/events?since_id=0&ticket={ticket}") as ws:
+        event = ws.receive_json()
+        assert event["summary"] == "RULE0 ENTRY_DRIFT: WAIT" and event["id"] == 1
 
 
 # ==========================================================================
@@ -778,7 +792,8 @@ def test_the_websocket_still_answers_behind_the_shell():
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect("/ws/events") as ws:
             ws.receive_json()
-    with client.websocket_connect(f"/ws/events?since_id=0&token={TOKEN}") as ws:
+    ticket = client.get("/api/v1/ws-ticket", headers=AUTH).json()["ticket"]
+    with client.websocket_connect(f"/ws/events?since_id=0&ticket={ticket}") as ws:
         assert ws.receive_json()["summary"] == "Kernel DENY"
 
 
@@ -999,7 +1014,7 @@ def test_every_protected_route_needs_the_token_and_rejects_writes():
         for route in router.routes
     )
     assert {"/api/v1/agents", "/api/v1/agents/Kernel/log", "/api/v1/activity"} <= set(paths)
-    assert len(paths) == 10
+    assert len(paths) == 11
     for path in paths:
         assert client.get(path).status_code == 401, path
         assert client.get(path, headers={"Authorization": "Bearer wrong-" + "q" * 30}).status_code == 401, path
@@ -1151,3 +1166,536 @@ def test_the_activity_screen_is_served_like_the_others():
     assert response.headers["cache-control"] == "no-store"
     assert (STATIC / "activity.html").is_file()
     assert client.get("/api/v1/activity").status_code == 401  # the shell never shadows the API
+
+
+# ==========================================================================
+# Task O2c: one-time WebSocket tickets, log redaction, HEAD, refused orders
+# ==========================================================================
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _ws_app(tickets=None):
+    projector = Projector(ReadOnlyDB("dbname=never_opened"))
+    projector._publish([{"ts": None, "ring": 0, "agent": "kernel", "event_type": "kernel_deny", "severity": "error",
+                         "correlation_id": None, "trade_id": None, "summary": "Kernel DENY", "payload": {}}])
+    return build_app(SETTINGS, db=ReadOnlyDB("dbname=never_opened"), projector=projector, start_projector=False,
+                     tickets=tickets)
+
+
+def _new_ticket(client):
+    return client.get("/api/v1/ws-ticket", headers=AUTH).json()["ticket"]
+
+
+def _refusal_code(client, url, headers=None):
+    # since_id=0: a socket accepted by mistake gets an event and the test fails,
+    # rather than waiting for ever on a quiet feed.
+    url += ("&" if "?" in url else "?") + "since_id=0"
+    with pytest.raises(WebSocketDisconnect) as info:
+        with client.websocket_connect(url, headers=headers or {}) as ws:
+            ws.receive_json()
+    return info.value.code
+
+
+def test_ws_ticket_needs_the_bearer():
+    client = TestClient(_ws_app())
+    assert client.get("/api/v1/ws-ticket").status_code == 401
+    assert client.get("/api/v1/ws-ticket", headers={"Authorization": "Bearer wrong-" + "q" * 30}).status_code == 401
+    assert client.get(f"/api/v1/ws-ticket?token={TOKEN}").status_code == 401
+    assert client.app.state.ws_tickets.outstanding() == 0  # a refused caller gets nothing issued
+
+
+def test_ws_ticket_is_32_random_urlsafe_bytes_that_expires_in_30_seconds():
+    client = TestClient(_ws_app())
+    response = client.get("/api/v1/ws-ticket", headers=AUTH)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert set(body) == {"ticket", "expires_in"} and body["expires_in"] == 30
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}", body["ticket"])
+    assert len(base64.urlsafe_b64decode(body["ticket"] + "=")) == 32
+    assert _new_ticket(client) != body["ticket"]
+
+
+def test_a_ticket_opens_the_websocket_once():
+    client = TestClient(_ws_app())
+    ticket = _new_ticket(client)
+    with client.websocket_connect(f"/ws/events?since_id=0&ticket={ticket}") as ws:
+        assert ws.receive_json()["summary"] == "Kernel DENY"
+    assert _refusal_code(client, f"/ws/events?since_id=0&ticket={ticket}") == 4401
+    # A new ticket still works: refusing one spent ticket breaks nothing else.
+    with client.websocket_connect(f"/ws/events?since_id=0&ticket={_new_ticket(client)}") as ws:
+        assert ws.receive_json()["id"] == 1
+
+
+def test_a_ticket_expires_at_30_seconds():
+    clock = _Clock()
+    client = TestClient(_ws_app(WsTickets(clock=clock)))
+
+    almost = _new_ticket(client)
+    clock.now += 29.9
+    with client.websocket_connect(f"/ws/events?since_id=0&ticket={almost}") as ws:
+        assert ws.receive_json()["id"] == 1
+
+    expired = _new_ticket(client)
+    clock.now += 30
+    assert _refusal_code(client, f"/ws/events?since_id=0&ticket={expired}") == 4401
+
+
+def test_a_token_in_the_url_is_refused_with_4401():
+    client = TestClient(_ws_app())
+    for value in (TOKEN, "wrong-" + "z" * 30, ""):
+        assert _refusal_code(client, f"/ws/events?since_id=0&token={value}") == 4401
+    # Refused even beside a valid ticket and a valid bearer header.
+    assert _refusal_code(client, f"/ws/events?token={TOKEN}&ticket={_new_ticket(client)}", AUTH) == 4401
+
+
+@pytest.mark.parametrize("url", ["/ws/events", "/ws/events?ticket=", "/ws/events?ticket=" + "a" * 43, "/ws/events?ticket=%00"])
+def test_nothing_but_a_live_ticket_opens_the_websocket(url):
+    client = TestClient(_ws_app())
+    _new_ticket(client)  # one exists; these are not it
+    assert _refusal_code(client, url) == 4401
+    assert _refusal_code(client, url, AUTH) == 4401
+
+
+def test_at_most_100_tickets_are_outstanding_and_the_oldest_goes_first():
+    store = WsTickets(clock=_Clock())
+    issued = [store.issue() for _ in range(101)]
+    assert store.outstanding() == 100
+    assert store.redeem(issued[0]) is False
+    assert store.redeem(issued[1]) is True
+    assert store.redeem(issued[-1]) is True
+
+
+def test_expired_tickets_do_not_crowd_out_new_ones():
+    clock = _Clock()
+    store = WsTickets(clock=clock)
+    for _ in range(100):
+        store.issue()
+    clock.now += 30
+    store.issue()
+    assert store.outstanding() == 1
+
+
+def test_the_store_holds_no_ticket_in_the_clear():
+    store = WsTickets(clock=_Clock())
+    ticket = store.issue()
+    assert ticket not in repr(vars(store)) and ticket.encode() not in repr(vars(store)).encode()
+
+
+# --------------------------------------------------------------------------
+# logs: a real uvicorn, because TestClient never runs uvicorn's logging
+# --------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _real_server(app):
+    uvicorn = pytest.importorskip("uvicorn")
+    pytest.importorskip("websockets")  # uvicorn's WebSocket support
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None, log_level="debug", access_log=True)
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        assert time.monotonic() < deadline and thread.is_alive(), "the test server did not start"
+        time.sleep(0.01)
+    try:
+        yield server.servers[0].sockets[0].getsockname()[1]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+
+def _ws_first_frame(port, path):
+    """A real handshake on a bare socket: a client library would log the URL itself."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall(
+            (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+             f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode()
+        )
+        data = b""
+
+        def take(count):
+            nonlocal data
+            while len(data) < count:
+                chunk = sock.recv(4096)
+                assert chunk, "the server closed before the frame was complete"
+                data += chunk
+            taken, data = data[:count], data[count:]
+            return taken
+
+        while b"\r\n\r\n" not in data:
+            chunk = sock.recv(4096)
+            assert chunk, "the server closed during the handshake"
+            data += chunk
+        head, _, data = data.partition(b"\r\n\r\n")
+        first, second = take(1)[0], take(1)[0]
+        length = second & 0x7F
+        if length == 126:
+            length = int.from_bytes(take(2), "big")
+        elif length == 127:
+            length = int.from_bytes(take(8), "big")
+        return head.split(b"\r\n")[0].decode(), first & 0x0F, take(length)
+
+
+def _http_get(port, path, method="GET", headers=None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request(method, path, headers=headers or {})
+        response = connection.getresponse()
+        return response.status, response.read(), dict(response.getheaders())
+    finally:
+        connection.close()
+
+
+def _all_loggers_at_debug(caplog, monkeypatch):
+    names = {"uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi", "websockets", "websockets.server",
+             "observatory", "observatory.api", *logging.root.manager.loggerDict}
+    caplog.set_level(logging.DEBUG)
+    for name in sorted(names):
+        caplog.set_level(logging.DEBUG, logger=name)
+        monkeypatch.setattr(logging.getLogger(name), "propagate", True)
+        monkeypatch.setattr(logging.getLogger(name), "disabled", False)
+
+
+def _everything_logged(caplog, capfd):
+    captured = capfd.readouterr()
+    records = "\n".join(f"{r.name} {r.getMessage()} {vars(r)!r}" for r in caplog.records)
+    return "\n".join((records, caplog.text, captured.out, captured.err))
+
+
+def test_a_ticket_connect_logs_neither_ticket_nor_token(caplog, capfd, monkeypatch):
+    _all_loggers_at_debug(caplog, monkeypatch)
+    with _real_server(_ws_app()) as port:
+        status, body, _ = _http_get(port, "/api/v1/ws-ticket", headers=AUTH)
+        assert status == 200
+        ticket = json.loads(body)["ticket"]
+
+        line, opcode, payload = _ws_first_frame(port, f"/ws/events?since_id=0&ticket={ticket}")
+        assert "101" in line and opcode == 1 and json.loads(payload)["summary"] == "Kernel DENY"
+        # Spent, and the code reaches a real client over the wire.
+        line, opcode, payload = _ws_first_frame(port, f"/ws/events?since_id=0&ticket={ticket}")
+        assert "101" in line and opcode == 8 and int.from_bytes(payload[:2], "big") == 4401
+
+    logged = _everything_logged(caplog, capfd)
+    assert ticket not in logged and TOKEN not in logged
+    assert "/ws/events?since_id=0&ticket=*" in logged  # the line WAS logged, so this proves something
+
+
+def test_a_refused_token_connect_logs_no_token(caplog, capfd, monkeypatch):
+    _all_loggers_at_debug(caplog, monkeypatch)
+    wrong = "wrong-value-" + "w" * 30
+    with _real_server(_ws_app()) as port:
+        for value in (TOKEN, wrong):
+            line, opcode, payload = _ws_first_frame(port, f"/ws/events?since_id=0&token={value}")
+            assert "101" in line and opcode == 8 and int.from_bytes(payload[:2], "big") == 4401
+        # The access log, on here, carries the query string of a plain request too.
+        assert _http_get(port, f"/api/v1/health?token={wrong}&ticket={wrong}")[0] == 200
+
+    logged = _everything_logged(caplog, capfd)
+    assert TOKEN not in logged and wrong not in logged
+    assert "/ws/events?since_id=0&token=*" in logged and "/api/v1/health?token=*&ticket=*" in logged
+
+
+def _record(msg, args=None, exc_info=None):
+    return logging.LogRecord("uvicorn.error", logging.INFO, __file__, 1, msg, args, exc_info)
+
+
+@pytest.mark.parametrize(
+    "msg, args, expected",
+    [
+        # as uvicorn logs a handshake
+        ('%s - "WebSocket %s" [accepted]', ("127.0.0.1:5", "/ws/events?token=abc&ticket=xyz"),
+         '127.0.0.1:5 - "WebSocket /ws/events?token=*&ticket=*" [accepted]'),
+        ('%s - "WebSocket %s" 403', ("127.0.0.1:5", "/ws/events?since_id=7&ticket=xyz&x=1"),
+         '127.0.0.1:5 - "WebSocket /ws/events?since_id=7&ticket=*&x=1" 403'),
+        # as the websockets library logs one at DEBUG
+        ("< GET %s HTTP/1.1", ("/ws/events?token=abc",), "< GET /ws/events?token=* HTTP/1.1"),
+        # already formatted, bytes, a mapping, odd spellings
+        ("GET /ws/events?token=abc&ticket=xyz HTTP/1.1", None, "GET /ws/events?token=*&ticket=* HTTP/1.1"),
+        ("query %s", (b"token=abc",), "query b'token=*'"),
+        ("%(q)s", ({"q": "ticket=xyz"},), "ticket=*"),
+        ("/x?TOKEN=abc&Ticket=xyz", None, "/x?TOKEN=*&Ticket=*"),
+        ("/x?access_token=abc", None, "/x?access_token=*"),
+        ("/x?next=token%3Dabc", None, "/x?next=token%3D*"),
+        ("token='abc' ticket=\"xyz\"", None, "token='*' ticket=\"*\""),
+        # what a hand-made client could send: the app decodes these keys to token=
+        ("/x?%74oken=abc&%74%6Fk%65n=xyz", None, "/x?%74oken=*&%74%6Fk%65n=*"),
+        ('%s - "WebSocket %s" 403', ("127.0.0.1:5", '/ws/events?ticket=ab"xyz'),
+         '127.0.0.1:5 - "WebSocket /ws/events?ticket=*" 403'),
+        ('"GET /ws/events?ticket=ab"xyz" 403', None, '"GET /ws/events?ticket=*" 403'),
+        ("/x?auth=Bearer%20abc", None, "/x?auth=Bearer%20*"),
+        # the key in the format and the value in the arguments
+        ("token=%s", ("abc",), "token=*"),
+        ("ticket=%s and %d more", ("xyz", 3), "ticket=* and 3 more"),
+    ],
+)
+def test_the_filter_redacts_a_uvicorn_style_line(msg, args, expected):
+    # LogRecord unwraps a lone mapping from its tuple, as logging itself does.
+    record = _record(msg, args)
+    assert RedactSecrets().filter(record) is True
+    assert record.getMessage() == expected
+    assert "abc" not in repr(vars(record)) and "xyz" not in repr(vars(record))
+
+
+def test_the_filter_leaves_everything_else_alone():
+    args = ("127.0.0.1:5", "/ws/events?since_id=7")
+    record = _record('%s - "WebSocket %s" [accepted]', args)
+    RedactSecrets().filter(record)
+    assert record.args is args and record.msg == '%s - "WebSocket %s" [accepted]'
+    # The app's own refusal sentence names the token, with no value to hide.
+    plain = "WebSocket refused: it carried the access token in its URL (value not logged)"
+    assert redact_secrets(plain) == plain
+    assert redact_secrets("token=") == "token="
+
+
+def test_the_filter_keeps_access_lines_formattable():
+    # uvicorn's access formatter unpacks exactly five arguments.
+    from uvicorn.logging import AccessFormatter
+
+    record = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+                               ("127.0.0.1:5", "GET", "/x?token=abc&ticket=xyz", "1.1", 200), None)
+    RedactSecrets().filter(record)
+    line = AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False).format(record)
+    assert "/x?token=*&ticket=*" in line and "abc" not in line and "xyz" not in line
+
+
+def test_the_filter_cleans_tracebacks_and_bad_format_strings():
+    try:
+        raise ValueError("bad url /ws/events?token=abc")
+    except ValueError:
+        record = _record("failed", None, sys.exc_info())
+    RedactSecrets().filter(record)
+    formatted = logging.Formatter().format(record)
+    assert "ValueError" in formatted and "abc" not in formatted and "token=*" in formatted
+
+    broken = _record("%d items", ("token=abc",))  # would make logging print its raw arguments
+    RedactSecrets().filter(broken)
+    assert "abc" not in broken.getMessage() and "abc" not in repr(vars(broken))
+
+
+@pytest.fixture
+def uvicorn_logging():
+    """Building a uvicorn Config rewrites its loggers: put them back afterwards."""
+    names = ("uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi")
+    root = logging.getLogger()
+    saved = [(logging.getLogger(n), logging.getLogger(n).handlers[:], logging.getLogger(n).filters[:],
+              logging.getLogger(n).level, logging.getLogger(n).propagate) for n in names]
+    root_filters = {h: h.filters[:] for h in root.handlers}
+    yield
+    for logger, handlers, filters, level, propagate in saved:
+        logger.handlers[:] = handlers
+        logger.filters[:] = filters
+        logger.setLevel(level)
+        logger.propagate = propagate
+    for handler, filters in root_filters.items():
+        handler.filters[:] = filters
+
+
+def test_the_real_server_config_redacts_through_uvicorns_own_handlers(uvicorn_logging, capfd):
+    config = api_module._server_config(_offline_app(), SETTINGS)
+    assert config.access_log is False and config.server_header is False
+
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        assert any(isinstance(f, RedactSecrets) for f in logging.getLogger(name).filters), name
+    handlers = logging.getLogger("uvicorn").handlers
+    assert handlers and all(any(isinstance(f, RedactSecrets) for f in h.filters) for h in handlers)
+
+    logging.getLogger("uvicorn.error").info('%s - "WebSocket %s" [accepted]', "127.0.0.1:5", "/ws/events?token=abc&ticket=xyz")
+    # A child logger has no filter of its own: its record is cleaned at the handler.
+    logging.getLogger("uvicorn.asgi").setLevel(logging.INFO)
+    logging.getLogger("uvicorn.asgi").info("scope /ws/events?token=abc&ticket=xyz")
+    captured = capfd.readouterr()
+    output = captured.out + captured.err
+    assert '"WebSocket /ws/events?token=*&ticket=*" [accepted]' in output
+    assert "scope /ws/events?token=*&ticket=*" in output
+    assert "abc" not in output and "xyz" not in output
+
+
+def test_a_root_handler_the_app_installs_is_redacted_too():
+    root = logging.getLogger()
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    root.addHandler(handler)
+    try:
+        api_module.install_log_redaction()
+        api_module.install_log_redaction()  # safe to repeat
+        assert len([f for f in handler.filters if isinstance(f, RedactSecrets)]) == 1
+        logging.getLogger("some.library").warning("calling /x?token=abc&ticket=xyz")
+    finally:
+        root.removeHandler(handler)
+    assert "/x?token=*&ticket=*" in stream.getvalue() and "abc" not in stream.getvalue()
+
+
+def test_main_serves_through_the_redacting_config(uvicorn_logging, monkeypatch):
+    uvicorn = pytest.importorskip("uvicorn")
+    monkeypatch.setenv("OBSERVATORY_DATABASE_URL", "dbname=never_opened")
+    monkeypatch.setenv("OBSERVATORY_TOKEN", TOKEN)
+    seen = {}
+
+    class FakeServer:
+        started = True
+
+        def __init__(self, config):
+            seen["filtered"] = all(
+                any(isinstance(f, RedactSecrets) for f in h.filters) for h in logging.getLogger("uvicorn").handlers
+            )
+
+        def run(self):
+            seen["ran"] = True
+
+    monkeypatch.setattr(uvicorn, "Server", FakeServer)
+    assert api_module.main() == 0
+    assert seen == {"filtered": True, "ran": True}
+    FakeServer.started = False  # a failed start must not look like a clean exit
+    assert api_module.main() == 3
+
+
+# --------------------------------------------------------------------------
+# HEAD
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/", "/agents", "/activity", "/trades", "/manifest.webmanifest", "/no-such-screen"])
+def test_head_on_the_app_answers_like_get_without_the_body(path):
+    client = _static_client()
+    got = client.get(path)
+    head = client.head(path)
+    assert head.status_code == got.status_code
+    assert head.content == b""
+    assert got.content != b""
+    assert head.headers["content-length"] == str(len(got.content))
+    for name in ("content-type", "cache-control", "content-security-policy", "x-content-type-options"):
+        assert head.headers[name] == got.headers[name], name
+
+
+def test_head_on_slash_is_200_with_no_body_and_post_is_405():
+    client = _static_client()
+    head = client.head("/")
+    assert head.status_code == 200 and head.content == b""
+    post = client.post("/")
+    assert post.status_code == 405 and post.headers["allow"] == "GET, HEAD"
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE"])
+@pytest.mark.parametrize("path", ["/", "/agents", "/_next/static/nope.js"])
+def test_every_other_method_on_the_app_is_405(method, path):
+    assert _static_client().request(method, path).status_code == 405
+
+
+@pytest.mark.parametrize("path", ["/api/v1/state", "/api/v1/ws-ticket", "/api/v1/health", "/api/v1/nope", "/ws/events"])
+def test_head_stays_off_the_api(path):
+    app = _ws_app()
+    client = TestClient(app)
+    for headers in ({}, AUTH):
+        response = client.head(path, headers=headers)
+        assert response.status_code == 405, path
+        assert response.content == b""
+    assert app.state.ws_tickets.outstanding() == 0  # HEAD never issues a ticket
+
+
+def test_head_works_on_a_real_server(caplog):
+    caplog.set_level(logging.DEBUG)
+    with _real_server(_ws_app()) as port:
+        status, body, headers = _http_get(port, "/", method="HEAD")
+        got_status, got_body, _ = _http_get(port, "/")
+        assert (status, body) == (200, b"") and got_status == 200
+        assert headers["content-length"] == str(len(got_body))
+        assert _http_get(port, "/", method="POST")[0] == 405
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+# --------------------------------------------------------------------------
+# refused router orders
+# --------------------------------------------------------------------------
+
+O2C = "TST_O2C"
+
+
+def _position(seed, order_id, state, closed_at, **extra):
+    return seed.add(
+        "positions", client_order_id=order_id, source="POD", pod="S1_FIXFADE", direction="LONG", lots=0.01,
+        state=state, closed_at=closed_at, created_at=closed_at, **extra,
+    )
+
+
+def test_a_refused_router_order_is_not_a_closed_trade(obs_db, seed):
+    real_close = datetime(2001, 11, 5, 3, 0, tzinfo=timezone.utc)
+    refused_later = real_close + timedelta(hours=2)
+    now = real_close + timedelta(hours=3)
+    _position(seed, "TST-O2C-CLOSED", "CLOSED", real_close, opened_at=real_close - timedelta(hours=1),
+              realized_pnl_usd=5.0, close_reason="TP2")
+    # router.py stamps closed_at on a refused order, and it has no opened_at.
+    _position(seed, "TST-O2C-REFUSED", "FAILED", refused_later, close_reason="KERNEL_KILL")
+
+    perf = queries.perf(obs_db, now, "day", symbol=O2C)
+    assert (perf["router"]["n"], perf["router"]["wins"]) == (1, 1)
+    assert perf["router"]["pnl_usd"] == pytest.approx(5.0)
+    assert perf["newest_data_at"] == real_close.isoformat()  # not the later refusal
+
+    anchored = queries.perf(obs_db, now, "day", symbol=O2C, anchor="latest")
+    assert anchored["until"] == real_close.isoformat()
+    assert anchored["router"]["n"] == 1
+
+
+def test_a_desk_with_only_refused_orders_has_no_closes(obs_db, seed):
+    refused = datetime(2001, 11, 12, 3, 0, tzinfo=timezone.utc)
+    _position(seed, "TST-O2C-ONLY-REFUSED", "FAILED", refused, close_reason="BRIDGE_FAILED")
+
+    perf = queries.perf(obs_db, refused + timedelta(hours=1), "day", symbol=O2C)
+    assert perf["router"]["n"] == 0 and perf["router"]["pnl_usd"] == 0
+    # Whatever older rows the database holds, a refusal is not the newest close.
+    assert perf["newest_data_at"] != refused.isoformat()
+
+
+# --------------------------------------------------------------------------
+# the build
+# --------------------------------------------------------------------------
+
+
+def _socket_url_problems(text):
+    """How a built file's WebSocket URL could carry the token. [] when it cannot."""
+    if "/ws/events" not in text:
+        return []
+    problems = []
+    if re.search(r"/ws/events\?[^`\"']*token", text):
+        problems.append("token in the URL literal")
+    params = re.findall(r"URLSearchParams\(\{[^{}]*since_id[^{}]*\}\)", text)
+    if not params:
+        problems.append("the socket parameters were not found")
+    for block in params:
+        if "ticket" not in block:
+            problems.append(f"no ticket in {block}")
+        if "token" in block:
+            problems.append(f"token in {block}")
+    return problems
+
+
+def test_the_built_static_files_have_no_token_in_the_websocket_url():
+    files = _static_text_files()
+    texts = {str(p.relative_to(STATIC)): p.read_text(errors="ignore") for p in files}
+    assert [name for name, text in texts.items() if "token=" in text] == []
+
+    sockets = {name: text for name, text in texts.items() if "/ws/events" in text}
+    assert sockets, "the WebSocket code was not found in the build"
+    assert {name: _socket_url_problems(text) for name, text in sockets.items()} == {name: [] for name in sockets}
+    assert any("/api/v1/ws-ticket" in text for text in texts.values())
+
+
+def test_the_build_check_catches_how_the_old_build_did_it():
+    # The old build had no literal "token=": a plain string search passed on it.
+    old = 'r=new URLSearchParams({since_id:String(t),token:e});return`${n}://${window.location.host}/ws/events?${r.toString()}`'
+    assert "token=" not in old
+    assert _socket_url_problems(old)
+    new = 'r=new URLSearchParams({since_id:String(t),ticket:e});return`${n}://${window.location.host}/ws/events?${r.toString()}`'
+    assert _socket_url_problems(new) == []

@@ -14,13 +14,17 @@ The Observatory API — GET only, bearer-token auth, no write path anywhere.
     GET /api/v1/agents                 every agent, silent ones included (Task O2b)
     GET /api/v1/agents/{agent}/log?limit=&before_id=
     GET /api/v1/activity?agent=&level=&q=&since=&before_id=&limit=
-    WS  /ws/events                     pushes new events
+    GET /api/v1/ws-ticket              a one-time ticket for /ws/events (Task O2c)
+    WS  /ws/events?ticket=&since_id=   pushes new events
     GET /  and any other path          the static web app shell (no auth, no data)
 
-Auth: `Authorization: Bearer <token>`, compared in constant time. The query
-parameter `token=` is accepted ONLY on the WebSocket, because browsers cannot
-set headers on a WebSocket handshake; uvicorn's access log is therefore off,
-so that query string is never written to a log. Any method other than GET/HEAD
+Auth: `Authorization: Bearer <token>`, compared in constant time. The token
+never travels in a URL. Browsers cannot set headers on a WebSocket handshake, so
+the app first fetches a one-time ticket with its bearer header and puts THAT in
+the WebSocket URL: used once or 30 s old, a leaked ticket is worthless. A
+`token=` query parameter is refused with close code 4401. uvicorn logs every
+handshake URL whatever its access log is set to, so a logging filter rewrites
+token= and ticket= values to * as a second lock. Any method other than GET/HEAD
 is answered 405 before routing. CORS is off. OpenAPI/docs pages are off.
 
 Static web app (Task O3): observatory/static holds the committed Next.js build.
@@ -31,22 +35,29 @@ Next.js static-export convention (file, file.html, dir/index.html, else the
 app's 404.html with status 404). A path under /api or /ws never falls through
 to the shell. HTML is never cached; hashed assets are immutable; a Content
 Security Policy keeps the page on this origin and forbids service workers.
+HEAD on these paths answers what GET answers, without the body.
 
 Run:  python -m observatory.api      (reads OBSERVATORY_* from the environment)
 """
 import asyncio
+import hashlib
 import hmac
 import logging
+import re
+import secrets
 import sys
 import threading
+import time
+from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 import psycopg2
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path as PathParam, Query, Request, WebSocket
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.websockets import WebSocketDisconnect
 
 from . import queries
@@ -59,6 +70,9 @@ logger = logging.getLogger("observatory.api")
 _ALLOWED_METHODS = ("GET", "HEAD")
 WS_PUSH_INTERVAL_S = 1.0
 WS_BATCH_LIMIT = 200
+WS_TICKET_TTL_S = 30
+WS_TICKET_MAX_OUTSTANDING = 100
+WS_CLOSE_UNAUTHORIZED = 4401
 # Free-text parameters may not carry NUL: the database driver refuses it (422, not 500).
 _NO_NUL = r"^[^\x00]*$"
 
@@ -93,6 +107,132 @@ _STATIC_HEADERS = {
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+class WsTickets:
+    """
+    One-time WebSocket tickets, in memory only: single use, short-lived, and a
+    bounded number outstanding (the oldest is evicted). Only a hash of each is
+    held, so neither memory nor the timing of a lookup says anything about one.
+    """
+
+    def __init__(self, ttl_s: float = WS_TICKET_TTL_S, max_outstanding: int = WS_TICKET_MAX_OUTSTANDING, clock=time.monotonic) -> None:
+        self.ttl_s = ttl_s
+        self.max_outstanding = max_outstanding
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._expiry: "OrderedDict[bytes, float]" = OrderedDict()  # issue order, so also expiry order
+
+    @staticmethod
+    def _key(ticket: str) -> bytes:
+        return hashlib.sha256(ticket.encode("utf-8", "replace")).digest()
+
+    def issue(self) -> str:
+        ticket = secrets.token_urlsafe(32)
+        with self._lock:
+            now = self._clock()
+            while self._expiry and next(iter(self._expiry.values())) <= now:
+                self._expiry.popitem(last=False)
+            while len(self._expiry) >= self.max_outstanding:
+                self._expiry.popitem(last=False)
+            self._expiry[self._key(ticket)] = now + self.ttl_s
+        return ticket
+
+    def redeem(self, ticket: Optional[str]) -> bool:
+        """True once for a live ticket. Any attempt uses it up, valid or not."""
+        if not ticket:
+            return False
+        with self._lock:
+            expires = self._expiry.pop(self._key(ticket), None)
+            return expires is not None and self._clock() < expires
+
+    def outstanding(self) -> int:
+        with self._lock:
+            return len(self._expiry)
+
+
+def _spelled(word: str) -> str:
+    """Each letter as itself or percent-encoded: ?%74oken= reaches the app as token=."""
+    return "".join(f"(?:{c}|%{ord(c):02x}|%{ord(c.upper()):02x})" for c in word)
+
+
+# The value after token= or ticket=, up to the next parameter or space. A quote
+# ends it only where a quote could close it (before &, a space or the end), so a
+# quote inside a crafted value does not leave the rest of it in the clear.
+_SECRET_VALUE = re.compile(
+    r"(?i)((?:" + _spelled("token") + "|" + _spelled("ticket") + r")(?:=|%3d)[\"']?)[^&\s]+?(?=[\"']?(?:[&\s]|$))"
+)
+_BEARER_VALUE = re.compile(r"(?i)(bearer(?:\s|%20|\+)+)[^&\s\"']+")
+_REDACTED_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi")
+
+
+def redact_secrets(text: str) -> str:
+    return _BEARER_VALUE.sub(r"\1*", _SECRET_VALUE.sub(r"\1*", text))
+
+
+class RedactSecrets(logging.Filter):
+    """
+    Rewrites token= and ticket= values to * in a log record, whichever part of
+    it they arrive in. A record with nothing to hide is left untouched, and the
+    arguments keep their shape, because uvicorn's access formatter unpacks them.
+    """
+
+    @staticmethod
+    def _clean(value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_secrets(value)
+        try:
+            text = str(value)
+        except Exception:
+            return value
+        cleaned = redact_secrets(text)
+        return value if cleaned == text else cleaned
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            # A bad format string: logging would print the raw arguments to stderr.
+            record.msg, record.args = redact_secrets(f"{record.msg} {record.args}"), None
+            message = record.msg
+        if redact_secrets(message) != message:
+            if isinstance(record.args, tuple):
+                record.args = tuple(self._clean(arg) for arg in record.args)
+            elif isinstance(record.args, Mapping):
+                record.args = {key: self._clean(arg) for key, arg in record.args.items()}
+            record.msg = self._clean(record.msg)
+            try:
+                rebuilt = record.getMessage()
+                still_there = redact_secrets(rebuilt) != rebuilt
+            except Exception:
+                still_there = True
+            if still_there:  # e.g. "token=%s": the key is in the format, the value in the arguments
+                record.__dict__.pop("color_message", None)
+                record.msg, record.args = redact_secrets(message), None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = redact_secrets(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact_secrets(record.stack_info)
+        return True
+
+
+def install_log_redaction() -> None:
+    """
+    Put the filter on uvicorn's loggers and on every handler they or the root
+    logger have. A filter on a logger only sees what is logged directly to it;
+    one on a handler sees everything that reaches it. Safe to call repeatedly,
+    and needed again after anything reconfigures logging.
+    """
+    named = [logging.getLogger(name) for name in _REDACTED_LOGGERS]
+    root = logging.getLogger()
+    targets = [*named, root]
+    for source in (*named, root):
+        targets.extend(source.handlers)
+    for target in targets:
+        if not any(isinstance(existing, RedactSecrets) for existing in target.filters):
+            target.addFilter(RedactSecrets())
 
 
 class ReadOnlyMethods:
@@ -162,9 +302,12 @@ def build_app(
     start_projector: bool = True,
     clock=_utcnow,
     static_dir: Optional[Path] = None,
+    tickets: Optional[WsTickets] = None,
 ) -> FastAPI:
     """Assemble the app. Raises SettingsError when the environment is incomplete."""
+    install_log_redaction()
     settings = settings or load_settings()
+    tickets = tickets or WsTickets()
     db = db or ReadOnlyDB(settings.database_url)
     projector = projector or Projector(db)
     stop = threading.Event()
@@ -193,6 +336,7 @@ def build_app(
     app.add_middleware(ReadOnlyMethods)
     app.state.projector = projector
     app.state.db = db
+    app.state.ws_tickets = tickets
 
     def require_token(request: Request) -> None:
         if not _token_matches(_bearer(request.headers.get("authorization")), settings.token):
@@ -216,6 +360,13 @@ def build_app(
         return {"ok": True, "projector_lag_s": projector_health["lag_s"], "projector": projector_health}
 
     api = APIRouter(prefix="/api/v1", dependencies=[Depends(require_token)])
+
+    @api.get("/ws-ticket")
+    def ws_ticket():
+        return JSONResponse(
+            {"ticket": tickets.issue(), "expires_in": tickets.ttl_s},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @api.get("/state")
     def state():
@@ -304,11 +455,25 @@ def build_app(
     app.include_router(agents_api)
     app.state.api_routers = [api, agents_api]
 
+    async def _refuse(websocket: WebSocket) -> None:
+        # Accepted first: closed during the handshake, a client only ever sees
+        # a bare 403, never the close code.
+        try:
+            await websocket.accept()
+            await websocket.close(code=WS_CLOSE_UNAUTHORIZED)
+        except (WebSocketDisconnect, RuntimeError) as exc:
+            logger.info("WebSocket client left while being refused: %s", type(exc).__name__)
+
     @app.websocket("/ws/events")
     async def ws_events(websocket: WebSocket):
-        presented = _bearer(websocket.headers.get("authorization")) or websocket.query_params.get("token")
-        if not _token_matches(presented, settings.token):
-            await websocket.close(code=1008)  # policy violation; handshake refused
+        if "token" in websocket.query_params:
+            # Refused even with a valid token or ticket beside it. Never accepted again.
+            logger.warning("WebSocket refused: it carried the access token in its URL (value not logged)")
+            await _refuse(websocket)
+            return
+        if not tickets.redeem(websocket.query_params.get("ticket")):
+            logger.info("WebSocket refused: its ticket was missing, used or expired")
+            await _refuse(websocket)
             return
         await websocket.accept()
         try:
@@ -335,23 +500,44 @@ def build_app(
     # unknown API path answers 404 JSON, never the shell.
     static_root = (static_dir or STATIC_DIR).resolve()
 
-    @app.get("/{path:path}", include_in_schema=False)
-    def web_app(path: str):
+    @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    def web_app(path: str, request: Request):
+        head = request.method == "HEAD"
         if _is_reserved("/" + path):
+            # HEAD is for the shell only: the API stays GET, as it always was.
+            if head:
+                return Response(status_code=405, headers={"Allow": "GET"})
             return JSONResponse({"error": "not found"}, status_code=404)
         found = _resolve_static(static_root, path)
         if found is not None:
-            return _static_response(static_root, found)
+            return _static_response(static_root, found)  # FileResponse omits the body on HEAD
         fallback = static_root / "404.html"
         if fallback.is_file():
             return _static_response(static_root, fallback, status_code=404)
-        return JSONResponse({"error": "not found"}, status_code=404)
+        return Response(status_code=404) if head else JSONResponse({"error": "not found"}, status_code=404)
 
     return app
 
 
+def _server_config(app: FastAPI, settings: Settings):
+    import uvicorn
+
+    config = uvicorn.Config(
+        app,
+        host=settings.bind,
+        port=settings.port,
+        access_log=False,  # no request is worth a log line; the redaction filter covers it if turned on
+        server_header=False,
+        proxy_headers=False,
+        log_level="info",
+    )
+    install_log_redaction()  # after the Config: building it replaces uvicorn's log handlers
+    return config
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-8s %(name)s: %(message)s")
+    install_log_redaction()
     try:
         settings = load_settings()
     except SettingsError as exc:
@@ -360,16 +546,12 @@ def main() -> int:
 
     import uvicorn
 
-    uvicorn.run(
-        build_app(settings),
-        host=settings.bind,
-        port=settings.port,
-        access_log=False,  # the WebSocket may carry token= in its query string
-        server_header=False,
-        proxy_headers=False,
-        log_level="info",
-    )
-    return 0
+    server = uvicorn.Server(_server_config(build_app(settings), settings))
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    return 0 if server.started else 3  # 3: uvicorn's own code for a failed start
 
 
 if __name__ == "__main__":

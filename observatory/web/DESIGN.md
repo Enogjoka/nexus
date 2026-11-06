@@ -504,22 +504,16 @@ above; most items make a sentence more exact.
 
 **Found while testing, outside this task's files**
 
-- The static file route in `observatory/api.py` answers GET only. Next 16.4's
-  static-export links prefetch with HEAD first, which the route answers 405.
-  The links set `prefetch={false}`, so the app makes no HEAD requests. Allowing
-  HEAD on the route is the server-side fix; it is outside Part 1's additive
-  anchoring, so it is left for a later task.
-- uvicorn logs every WebSocket handshake at INFO with its full query string,
-  which carries `token=`, on its error logger. `access_log=False` in `api.py`
-  does not cover it. Fixing it needs a change to `api.py` beyond the
-  anchoring (for example a filter on the `uvicorn.error` logger, or moving the
-  socket token into the `Sec-WebSocket-Protocol` header), so it is left for a
-  later task. Runs started for this task pipe the server's output through a
-  redaction filter.
-- The performance query counts a FAILED router order (refused by the kernel,
-  which stamps `closed_at`) as a close, and so does its newest-close date. That
-  predates this task; the app's sentences say "the last trade in either book
-  closed on", which inherits it.
 - The production copy holds Kernel rows from 7 Aug, 12:00 to 12:01, which look
   like test residue (Phase 1 finding F-05). They are shown as recorded, not
   filtered.
+
+**Fixed in task O2c**
+
+- The access token no longer appears in any URL or log. The WebSocket URL
+  carries a one-time ticket fetched with the bearer header before every connect
+  and reconnect (`lib/eventStream.ts`), and the server's log filter rewrites
+  `token=` and `ticket=` values to `*` as a second lock.
+- The server answers HEAD on the app's own paths. Link prefetch stays off.
+- A router order the kernel refused no longer counts as a closed trade, so
+  "the last trade in either book closed on" names a real close.

@@ -16,9 +16,10 @@ A private, installable (PWA) web app over the read-only Observatory API
 - No service worker and no data caching: a reload always starts empty, so
   stale trading data can never look live. HTML is served `no-store`.
 - The token is typed in on first visit and kept only in that browser's
-  `localStorage`; it is sent as `Authorization: Bearer` on REST and as
-  `?token=` on the WebSocket (the API's access log is off). "forget token"
-  removes it.
+  `localStorage`; it is only ever sent as `Authorization: Bearer`. The
+  WebSocket URL carries a one-time ticket instead, fetched with that header
+  before every connect and reconnect (good once, for 30 seconds). "forget
+  token" removes it.
 
 ## Build (Node >= 20.9; developed on Node 24)
 
@@ -58,5 +59,6 @@ origin; production always uses the static build served by the API.
 - `components/` — shell (token gate, status bar, stale banner, nav) and screens.
 - `lib/logic.ts` — every status rule (staleness, AI light, countdown, R
   formatting, marker clusters) as pure functions, tested in `lib/logic.test.ts`.
-- `lib/data.tsx` — REST polling (10 s) and the `/ws/events` stream with
-  exponential-backoff reconnect.
+- `lib/data.tsx` — REST polling (10 s) and the `/ws/events` stream.
+- `lib/eventStream.ts` — that stream's connection loop: catch-up, a new ticket,
+  the socket, exponential-backoff reconnect. Tested in `lib/eventStream.test.ts`.

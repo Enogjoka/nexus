@@ -465,7 +465,7 @@ def perf(
             "SELECT max(outcome_ts) AS t FROM signals WHERE " + " AND ".join(newest_clauses) + " LIMIT 1",
             tuple(newest_params),
         ) or {}).get("t"),
-        (db.one("SELECT max(closed_at) AS t FROM positions WHERE closed_at <= %s LIMIT 1", (now,)) or {}).get("t"),
+        (db.one("SELECT max(closed_at) AS t FROM positions WHERE state = 'CLOSED' AND closed_at <= %s LIMIT 1", (now,)) or {}).get("t"),
     )
     # The window covers closes; anchored, it ends at the newest close.
     end = _window_end(now, newest, anchor)
@@ -500,7 +500,8 @@ def perf(
         tuple(expired_params),
     )
 
-    router_clauses = ["closed_at IS NOT NULL", "closed_at <= %s"]
+    # A refused order (state FAILED) also gets closed_at, but it never traded.
+    router_clauses = ["state = 'CLOSED'", "closed_at IS NOT NULL", "closed_at <= %s"]
     router_params: List[Any] = [end]
     if since is not None:
         router_clauses.append("closed_at >= %s")
