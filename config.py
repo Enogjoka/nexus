@@ -47,6 +47,18 @@ TRIAGE_MODEL = "claude-sonnet-4-6"
 OPENAI_MODEL = "gpt-4.1"
 GEMINI_MODEL = "gemini-2.5-flash"
 
+# MODEL PRICES (Task FIX1) — USD per million tokens, standard first-party API
+# rates, no caching or batch discount. Verified 2026-11-13 against
+# https://platform.claude.com/docs/en/about-claude/pricing. ai/analysis.py
+# costs each call at the rate of the model it actually called; a model missing
+# from this table is costed at the most expensive rate listed, so an unknown
+# model can only bring the daily cap closer, never push it away.
+MODEL_PRICES_USD_PER_MTOK = {
+    "claude-fable-5": {"input": 10.0, "output": 50.0},
+    "claude-opus-5-5": {"input": 4.0, "output": 20.0},
+    "claude-sonnet-4-6": {"input": 3.0, "output": 15.0},
+}
+
 # THRESHOLDS
 MIN_CONFIDENCE = 55
 MAX_DAILY_COST = 10.0
@@ -100,8 +112,21 @@ OFFERED_ANCHORS = [
 ]
 # Estimated USD cost per 1M tokens, used ONLY to accumulate the daily budget
 # guard (STATE.budget_spent_today) — approximate, not a billing source of truth.
+# Task FIX1: ai/analysis.py no longer uses these (it prices by model from
+# MODEL_PRICES_USD_PER_MTOK). They remain for the callers that still read them:
+# ai/doctrine.py (doctrine + triage) and fusion/learning_loop.py (weekly prose),
+# until the doctrine amendment / plan A4 moves them to the table.
 ANALYSIS_COST_PER_MTOK_INPUT = 3.0
 ANALYSIS_COST_PER_MTOK_OUTPUT = 15.0
+
+# SWING MASTER SWITCH (Task FIX1) — the operator's own lock on the swing path.
+# ai/analysis.py checks it at the top of every cycle, BEFORE the doctrine gate
+# and before any Claude call: anything but True ends the cycle SWING_DISABLED.
+# It stays False until A2 (one thesis, one position) and B1 (swing through the
+# router and kernel) are merged — until then one idea can still become N
+# positions outside Ring 0 (TROUBLESHOOT_2026-11-13, root cause #4). It can
+# only restrict: True merely hands the decision back to the doctrine gate.
+SWING_TRADING_ENABLED = False
 # Task A1: at most one Telegram alert per API-failure category (credit / auth /
 # rate) per this many minutes. Other failures are logged only.
 API_ALERT_COOLDOWN_MINUTES = 60
@@ -330,7 +355,11 @@ KERNEL_EQUITY_FLOOR = 100.0   # below this something is deeply wrong
 # The head-of-desk emits a Doctrine (enums + bounded floats), never an order.
 # Every failure path degrades to FLAT: silence is safe, guessing is not.
 POD_NAMES = ["S1_FIXFADE", "S2_VWAPSNAP", "S3_BASIS", "S4_NEWSBURST"]
-DOCTRINE_MODEL = "claude-fable-5"
+# Task FIX1: the posture call moves from claude-fable-5 ($10/$50 per MTok) to
+# claude-opus-5-5 ($4/$20), the current Opus ID. The doctrine was 99.4% of
+# spend at ~65 calls a day (TROUBLESHOOT_2026-11-13 Q1). Triage and the analyst
+# keep their models.
+DOCTRINE_MODEL = "claude-opus-5-5"
 DOCTRINE_MAX_TOKENS = 1000
 DOCTRINE_TIMEOUT_SECONDS = 60
 # Cadence follows the clock: pods only matter when the book is active.

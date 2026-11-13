@@ -8,11 +8,14 @@ talk to nexus_dev and clean up the rows they create (by id).
 """
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 import config
+
+# Task FIX1: read before any fixture can touch it — the value this repo ships.
+SHIPPED_SWING_SWITCH = config.SWING_TRADING_ENABLED
 from ai import analysis
 from ai.analysis import (
     build_prompt,
@@ -44,6 +47,17 @@ def _reset_budget():
     STATE.budget_spent_today = 0.0
     yield
     STATE.budget_spent_today = saved
+
+
+@pytest.fixture(autouse=True)
+def _swing_switch_open(monkeypatch):
+    """
+    Task FIX1: the swing master switch ships False and ends every cycle before
+    the doctrine gate. The spine and A1 gate tests in this file test what sits
+    BEHIND the switch, so they run with it open. The FIX1 tests close it
+    explicitly, and SHIPPED_SWING_SWITCH pins the shipped value.
+    """
+    monkeypatch.setattr(config, "SWING_TRADING_ENABLED", True)
 
 
 # --------------------------------------------------------------------------
@@ -637,3 +651,154 @@ def test_alert_failure_never_raises(monkeypatch):
     monkeypatch.setattr(analysis, "send_alert", boom)
     monkeypatch.setattr(analysis, "_get_client", lambda: _FakeClient(exc=_StatusError("slow down", 429)))
     assert call_claude("prompt") is None
+
+
+# ==========================================================================
+# TASK FIX1 — swing master switch, per-model cost, budget reset
+# ==========================================================================
+
+
+class _ExplodingHolder:
+    """Counts reads and raises: proves the switch acts before the doctrine."""
+
+    def __init__(self):
+        self.reads = 0
+
+    def current(self, now_utc):
+        self.reads += 1
+        raise AssertionError("the doctrine must not be read while the switch is off")
+
+
+def test_fix1_swing_switch_ships_off():
+    assert SHIPPED_SWING_SWITCH is False
+
+
+def test_fix1_switch_off_ends_the_cycle_before_doctrine_and_claude(claude_calls, monkeypatch, a1_rows):
+    monkeypatch.setattr(config, "SWING_TRADING_ENABLED", False)
+    holder = _ExplodingHolder()
+    result = run_analysis_cycle(make_state(), A1_UTC, holder=holder)
+    assert result == {"outcome": "SWING_DISABLED", "reason": "swing disabled by operator config"}
+    assert len(claude_calls) == 0
+    assert holder.reads == 0
+
+
+@requires_db
+def test_fix1_switch_off_outranks_a_permissive_doctrine_and_writes_one_gate_row(
+    claude_calls, monkeypatch, a1_rows
+):
+    monkeypatch.setattr(config, "SWING_TRADING_ENABLED", False)
+    result = run_analysis_cycle(make_state(), A1_UTC, holder=make_holder())  # BOTH, swing allowed
+    assert result["outcome"] == "SWING_DISABLED"
+    assert len(claude_calls) == 0
+    rows = _gate_rows(A1_UTC)
+    assert len(rows) == 1
+    ts, symbol, rule_name, rule_result, details = rows[0]
+    assert ts == A1_UTC
+    assert symbol == config.YF_SYMBOL
+    assert (rule_name, rule_result) == ("DOCTRINE_GATE", "WAIT")
+    assert details["reason"] == "swing disabled by operator config"
+
+
+@pytest.mark.parametrize("value", [False, None, 1, "True", "yes"])
+def test_fix1_anything_but_true_is_off(value, claude_calls, monkeypatch, a1_rows):
+    monkeypatch.setattr(config, "SWING_TRADING_ENABLED", value)
+    result = run_analysis_cycle(make_state(), A1_UTC, holder=make_holder())
+    assert result["outcome"] == "SWING_DISABLED"
+    assert len(claude_calls) == 0
+
+
+def test_fix1_switch_off_still_blocks_when_the_audit_write_fails(claude_calls, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("db down at audit")
+
+    monkeypatch.setattr(config, "SWING_TRADING_ENABLED", False)
+    monkeypatch.setattr(database, "get_conn", boom)
+    result = run_analysis_cycle(make_state(), A1_UTC, holder=make_holder())
+    assert result["outcome"] == "SWING_DISABLED"
+    assert len(claude_calls) == 0
+
+
+def test_fix1_switch_on_hands_the_decision_back_to_the_doctrine_gate(claude_calls, a1_rows):
+    # The autouse fixture holds the switch open: a FLAT doctrine still blocks.
+    assert config.SWING_TRADING_ENABLED is True
+    result = run_analysis_cycle(make_state(), A1_UTC, holder=make_holder(**FLAT_FIELDS))
+    assert result == {"outcome": "DOCTRINE_BLOCKED", "reason": "bias FLAT"}
+    assert len(claude_calls) == 0
+
+
+def test_fix1_price_table_is_the_verified_list():
+    assert config.MODEL_PRICES_USD_PER_MTOK == {
+        "claude-fable-5": {"input": 10.0, "output": 50.0},
+        "claude-opus-5-5": {"input": 4.0, "output": 20.0},
+        "claude-sonnet-4-6": {"input": 3.0, "output": 15.0},
+    }
+
+
+def test_fix1_doctrine_moves_to_opus_and_the_other_models_stay():
+    assert config.DOCTRINE_MODEL == "claude-opus-5-5"
+    assert config.ANALYSIS_MODEL == "claude-fable-5"
+    assert config.TRIAGE_MODEL == "claude-sonnet-4-6"
+
+
+def test_fix1_call_claude_costs_the_shipped_analyst_at_fable_prices(monkeypatch):
+    recorder = {}
+    monkeypatch.setattr(
+        analysis, "_get_client",
+        lambda: _FakeClient(_FakeResponse("WAIT", 1000, 500), recorder=recorder),
+    )
+    assert call_claude("prompt") == "WAIT"
+    assert recorder["kwargs"]["model"] == "claude-fable-5"
+    # 1,000 in at $10/MTok + 500 out at $50/MTok
+    assert STATE.budget_spent_today == pytest.approx(0.010 + 0.025)
+
+
+@pytest.mark.parametrize("model", sorted(config.MODEL_PRICES_USD_PER_MTOK))
+def test_fix1_call_claude_costs_at_the_price_of_the_model_it_called(model, monkeypatch):
+    recorder = {}
+    monkeypatch.setattr(config, "ANALYSIS_MODEL", model)
+    monkeypatch.setattr(
+        analysis, "_get_client",
+        lambda: _FakeClient(_FakeResponse("WAIT", 1000, 500), recorder=recorder),
+    )
+    call_claude("prompt")
+    price = config.MODEL_PRICES_USD_PER_MTOK[model]
+    assert recorder["kwargs"]["model"] == model  # the model called is the model priced
+    assert STATE.budget_spent_today == pytest.approx(
+        1000 / 1e6 * price["input"] + 500 / 1e6 * price["output"]
+    )
+
+
+def test_fix1_an_unpriced_model_is_costed_at_the_highest_listed_rates(monkeypatch, caplog):
+    monkeypatch.setattr(config, "ANALYSIS_MODEL", "claude-not-in-the-table")
+    monkeypatch.setattr(
+        analysis, "_get_client", lambda: _FakeClient(_FakeResponse("WAIT", 1000, 500))
+    )
+    with caplog.at_level(logging.WARNING):
+        call_claude("prompt")
+    assert STATE.budget_spent_today == pytest.approx(1000 / 1e6 * 10.0 + 500 / 1e6 * 50.0)
+    assert "no price for model" in caplog.text
+
+
+@pytest.mark.parametrize("switch, holder_fields, outcome", [
+    (False, {}, "SWING_DISABLED"),
+    (True, FLAT_FIELDS, "DOCTRINE_BLOCKED"),
+])
+def test_fix1_a_blocked_cycle_on_a_new_utc_day_resets_the_budget(
+    switch, holder_fields, outcome, claude_calls, monkeypatch, a1_rows
+):
+    monkeypatch.setattr(config, "SWING_TRADING_ENABLED", switch)
+    monkeypatch.setattr(analysis, "_budget_day", A1_UTC.date() - timedelta(days=1))
+    STATE.budget_spent_today = 7.5
+    result = run_analysis_cycle(make_state(), A1_UTC, holder=make_holder(**holder_fields))
+    assert result["outcome"] == outcome
+    assert STATE.budget_spent_today == 0.0
+    assert analysis._budget_day == A1_UTC.date()
+    assert len(claude_calls) == 0
+
+
+def test_fix1_a_blocked_cycle_on_the_same_day_keeps_the_counter(claude_calls, monkeypatch, a1_rows):
+    monkeypatch.setattr(config, "SWING_TRADING_ENABLED", False)
+    monkeypatch.setattr(analysis, "_budget_day", A1_UTC.date())
+    STATE.budget_spent_today = 2.5
+    run_analysis_cycle(make_state(), A1_UTC, holder=make_holder())
+    assert STATE.budget_spent_today == 2.5

@@ -105,6 +105,16 @@ def _reports_to_tmp(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _swing_switch_open(monkeypatch):
+    """
+    Task FIX1: config.SWING_TRADING_ENABLED ships False and would end every
+    analysis cycle before the doctrine gate. The persist -> link tests below
+    exercise the spine behind it, so they run with the switch open.
+    """
+    monkeypatch.setattr(config, "SWING_TRADING_ENABLED", True)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_state():
     saved = STATE.market_data.get("macro_regime")
     yield

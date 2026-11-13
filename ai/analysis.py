@@ -18,7 +18,12 @@ never raw prices. INVARIANT 6 is upheld: the one external call (Claude) is
 timeout-wrapped, try/except-guarded, and logs every failure before returning
 None. A None anywhere downstream means WAIT — no trade.
 
-The doctrine binds this path (Task A1). The first step of every cycle reads
+The operator's swing master switch outranks everything (Task FIX1):
+config.SWING_TRADING_ENABLED other than True ends every cycle SWING_DISABLED
+before the doctrine is read and before any Claude call. The daily budget reset
+runs before even that, so it happens on every UTC day whatever blocks the cycle.
+
+The doctrine binds this path (Task A1). Behind the switch, every cycle reads
 the posture in force; FLAT, expired/absent, swing disallowed or a zero risk
 multiplier ends the cycle before a prompt is built. `bias` filters direction
 and `risk_multiplier` scales risk down — never up. A doctrine that cannot be
@@ -200,11 +205,31 @@ def _get_client():
     )
 
 
-def _estimate_cost(input_tokens: int, output_tokens: int) -> float:
-    return (
-        input_tokens / 1_000_000 * config.ANALYSIS_COST_PER_MTOK_INPUT
-        + output_tokens / 1_000_000 * config.ANALYSIS_COST_PER_MTOK_OUTPUT
+def _model_prices(model: str) -> Tuple[float, float]:
+    """
+    (input, output) USD per million tokens for `model`, from
+    config.MODEL_PRICES_USD_PER_MTOK. A model missing from the table is costed
+    at the most expensive input and output rates listed: an unknown price must
+    bring the daily cap closer, never push it further away.
+    """
+    table = config.MODEL_PRICES_USD_PER_MTOK
+    price = table.get(model)
+    if price is not None:
+        return float(price["input"]), float(price["output"])
+    logger.warning(
+        "analysis: no price for model %r in MODEL_PRICES_USD_PER_MTOK; costing at the highest listed rates",
+        model,
     )
+    return (
+        max(float(p["input"]) for p in table.values()),
+        max(float(p["output"]) for p in table.values()),
+    )
+
+
+def _estimate_cost(input_tokens: int, output_tokens: int, model: str) -> float:
+    """Estimated USD for one call, at the list price of the model that was called."""
+    price_in, price_out = _model_prices(model)
+    return input_tokens / 1_000_000 * price_in + output_tokens / 1_000_000 * price_out
 
 
 def _response_text(resp) -> Optional[str]:
@@ -292,10 +317,12 @@ def call_claude(prompt: str) -> Optional[str]:
         )
         return None
 
+    # One name for the model, read once: the call and its cost cannot disagree.
+    model = config.ANALYSIS_MODEL
     try:
         client = _get_client()
         resp = client.messages.create(
-            model=config.ANALYSIS_MODEL,
+            model=model,
             max_tokens=config.ANALYSIS_MAX_TOKENS,
             messages=[{"role": "user", "content": prompt}],
         )
@@ -316,7 +343,7 @@ def call_claude(prompt: str) -> Optional[str]:
     usage = getattr(resp, "usage", None)
     input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
     output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
-    cost = _estimate_cost(input_tokens, output_tokens)
+    cost = _estimate_cost(input_tokens, output_tokens, model)
     STATE.budget_spent_today += cost
     logger.info(
         "call_claude: usage in=%d out=%d est_cost=$%.4f budget_spent=$%.4f",
@@ -463,19 +490,12 @@ def _doctrine_ts(d: Any) -> Optional[str]:
     return ts.isoformat() if isinstance(ts, datetime) else None
 
 
-def _doctrine_blocked(d: Any, reason: str, utc_now: datetime) -> dict:
+def _write_gate_row(details: Dict[str, Any], utc_now: datetime) -> None:
     """
-    Record the block as ONE validator_log row at the cycle's own `utc_now`
-    (the correlation key) and return the DOCTRINE_BLOCKED outcome. A failed
-    audit write is logged and the cycle stays blocked.
+    ONE validator_log row DOCTRINE_GATE/WAIT at the cycle's own `utc_now` (the
+    correlation key). A failed audit write is logged and the cycle stays
+    blocked: the block never depends on the record of it.
     """
-    details = {
-        "bias": getattr(d, "bias", None),
-        "swing_signals_allowed": getattr(d, "swing_signals_allowed", None),
-        "risk_multiplier": getattr(d, "risk_multiplier", None),
-        "doctrine_ts": _doctrine_ts(d),
-        "reason": reason,
-    }
     try:
         with database.get_conn() as conn:
             with conn.cursor() as cur:
@@ -489,8 +509,41 @@ def _doctrine_blocked(d: Any, reason: str, utc_now: datetime) -> dict:
             "run_analysis_cycle: could not write DOCTRINE_GATE row; cycle stays blocked",
             exc_info=True,
         )
+
+
+def _doctrine_blocked(d: Any, reason: str, utc_now: datetime) -> dict:
+    """
+    Record the block as ONE validator_log row at the cycle's own `utc_now`
+    (the correlation key) and return the DOCTRINE_BLOCKED outcome. A failed
+    audit write is logged and the cycle stays blocked.
+    """
+    details = {
+        "bias": getattr(d, "bias", None),
+        "swing_signals_allowed": getattr(d, "swing_signals_allowed", None),
+        "risk_multiplier": getattr(d, "risk_multiplier", None),
+        "doctrine_ts": _doctrine_ts(d),
+        "reason": reason,
+    }
+    _write_gate_row(details, utc_now)
     logger.info("run_analysis_cycle: outcome=DOCTRINE_BLOCKED reason=%s", reason)
     return {"outcome": "DOCTRINE_BLOCKED", "reason": reason}
+
+
+SWING_DISABLED_REASON = "swing disabled by operator config"
+
+
+def _swing_disabled(utc_now: datetime) -> dict:
+    """
+    Task FIX1: the operator's master switch is off. Same audit shape as a
+    doctrine block (one DOCTRINE_GATE/WAIT row at `utc_now`), but the doctrine
+    is never read: the switch outranks it.
+    """
+    _write_gate_row(
+        {"reason": SWING_DISABLED_REASON, "switch": "SWING_TRADING_ENABLED"},
+        utc_now,
+    )
+    logger.info("run_analysis_cycle: outcome=SWING_DISABLED reason=%s", SWING_DISABLED_REASON)
+    return {"outcome": "SWING_DISABLED", "reason": SWING_DISABLED_REASON}
 
 
 def _persist_signal(
@@ -588,6 +641,17 @@ def run_analysis_cycle(state: dict, utc_now: datetime, holder=None) -> dict:
     """
     logger.info("run_analysis_cycle: start utc_now=%s", utc_now.isoformat())
 
+    # Task FIX1: the daily budget reset runs FIRST, before the swing switch and
+    # the doctrine gate, so it happens every UTC day even when every cycle is
+    # blocked. Behind the gate (A1) it never ran while the desk stood FLAT, and
+    # the shared counter only ever grew (TROUBLESHOOT_2026-11-13, root cause #5).
+    _reset_budget_if_new_day(utc_now)
+
+    # Task FIX1: the operator's swing master switch — before the doctrine is
+    # even read and before any Claude call. Anything but True is off.
+    if config.SWING_TRADING_ENABLED is not True:
+        return _swing_disabled(utc_now)
+
     # 0. doctrine gate — before the prompt is built and before any Claude call
     active_holder = holder if holder is not None else _doctrine.HOLDER
     try:
@@ -598,8 +662,6 @@ def run_analysis_cycle(state: dict, utc_now: datetime, holder=None) -> dict:
     block_reason = _doctrine_block_reason(doctrine)
     if block_reason is not None:
         return _doctrine_blocked(doctrine, block_reason, utc_now)
-
-    _reset_budget_if_new_day(utc_now)
 
     # 1. anchors + live price
     anchor_map = build_anchor_map(state)
