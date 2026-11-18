@@ -1699,3 +1699,27 @@ def test_the_build_check_catches_how_the_old_build_did_it():
     assert _socket_url_problems(old)
     new = 'r=new URLSearchParams({since_id:String(t),ticket:e});return`${n}://${window.location.host}/ws/events?${r.toString()}`'
     assert _socket_url_problems(new) == []
+
+
+# ==========================================================================
+# Task FIX3: the doctrine agent records a failed model call as API_UNAVAILABLE
+# ==========================================================================
+
+
+@pytest.mark.parametrize("source, raw_missing, api_failed", [
+    ("API_UNAVAILABLE", True, True),    # Task FIX3: no reply came
+    ("API_UNAVAILABLE", False, True),   # the label decides, not the raw column
+    ("PARSE_FALLBACK", True, True),     # rows written before Task FIX3
+    ("PARSE_FALLBACK", False, False),   # a reply arrived and could not be read
+    ("TRUNCATED", False, False),        # a reply arrived, cut off at max_tokens
+    ("EXPIRY_FALLBACK", True, False),
+    ("FABLE", False, False),
+])
+def test_api_failed_recognises_api_unavailable_and_legacy_rows(source, raw_missing, api_failed):
+    row = {
+        "id": 1, "ts": "2026-11-18T12:00:00+00:00", "bias": "FLAT", "conviction": 0,
+        "risk_multiplier": 0.0, "enabled_pods": [], "swing_signals_allowed": False,
+        "source": source, "no_trade_reason": "x", "review_horizon_min": 15, "raw_missing": raw_missing,
+    }
+    view = queries._doctrine_view(row, datetime(2026, 11, 18, 12, 5, tzinfo=timezone.utc))
+    assert view["api_failed"] is api_failed

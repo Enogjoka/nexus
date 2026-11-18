@@ -7,8 +7,9 @@ Honesty rules carried over from the Phase 1 verification:
     (F-40: some signals have no validator rows).
   * signals.filled_at and outcome_ts are H1 bar timestamps, not wall-clock
     fill or close times (F-39), and are labelled that way.
-  * A PARSE_FALLBACK doctrine with no raw response is an API failure, not a
-    parse failure (F-37), and is flagged "api_failed".
+  * An API_UNAVAILABLE doctrine (Task FIX3), or an older PARSE_FALLBACK one
+    with no raw response, is an API failure, not a parse failure (F-37), and is
+    flagged "api_failed".
   * Performance is reported per row AND per decision; rows from one thesis
     are not independent (F-07), and small samples say so.
   * cot_reports, econ_events and news_articles have no ts column (F-44);
@@ -108,9 +109,11 @@ def _doctrine_view(row: Optional[Dict[str, Any]], at: datetime) -> Optional[Dict
         "expires_at": expires_at.isoformat() if expires_at else None,
         "seconds_to_expiry": int((expires_at - at).total_seconds()) if expires_at else None,
         "expired": bool(expires_at and at > expires_at),
-        # F-37: the doctrine agent records a failed model call as
-        # PARSE_FALLBACK with no raw response.
-        "api_failed": row["source"] == "PARSE_FALLBACK" and bool(row["raw_missing"]),
+        # F-37: a failed model call. Since Task FIX3 the doctrine agent records
+        # it as API_UNAVAILABLE; rows written before that carry PARSE_FALLBACK
+        # with no raw response.
+        "api_failed": row["source"] == "API_UNAVAILABLE"
+        or (row["source"] == "PARSE_FALLBACK" and bool(row["raw_missing"])),
     }
 
 

@@ -337,7 +337,7 @@ def test_enabled_pods_round_trip_multiple_values(monkeypatch):
     assert sorted(pods) == ["S1_FIXFADE", "S3_BASIS"]
 
 
-def test_issue_doctrine_api_failure_persists_flat_parse_fallback(monkeypatch):
+def test_issue_doctrine_api_failure_persists_flat_api_unavailable(monkeypatch):
     monkeypatch.setattr(
         doc, "_get_client", lambda: FakeClient(error=RuntimeError("API is down"))
     )
@@ -349,7 +349,8 @@ def test_issue_doctrine_api_failure_persists_flat_parse_fallback(monkeypatch):
     bias, source = database.fetch(
         "SELECT bias, source FROM doctrines ORDER BY id DESC LIMIT 1"
     )[0]
-    assert (bias, source) == ("FLAT", doc.SOURCE_PARSE_FALLBACK)
+    # Task FIX3 (plan F-37): a failed call is API_UNAVAILABLE, no longer PARSE_FALLBACK.
+    assert (bias, source) == ("FLAT", doc.SOURCE_API_UNAVAILABLE)
 
 
 def test_issue_doctrine_malformed_response_persists_raw_text(monkeypatch):
@@ -763,3 +764,535 @@ def test_the_agent_consults_the_provider_when_issuing():
 
     source = inspect.getsource(doc.run_doctrine_agent)
     assert "issue_doctrine(state, now, current_pod_stats())" in source
+
+
+# ==========================================================================
+# TASK FIX3 — the doctrine amendment
+#
+# Every assertion above this block is unchanged except one, reported: the API
+# failure test now expects SOURCE_API_UNAVAILABLE (item 6), and its name says so.
+# ==========================================================================
+
+import bisect
+from types import SimpleNamespace
+
+from pods.vwap import session_of  # the hour-based session labels the data agent publishes
+
+MONDAY = datetime(2026, 11, 16, 0, 0, tzinfo=timezone.utc)  # a Monday
+FRIDAY = MONDAY + timedelta(days=4)
+SUNDAY = MONDAY + timedelta(days=6)
+T = MONDAY.replace(hour=10)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_doctrine_spend(monkeypatch):
+    """The daily doctrine ledger is module state; no test may leak spend into another."""
+    monkeypatch.setattr(doc, "_spend_day", None)
+    monkeypatch.setattr(doc, "_spend_usd", 0.0)
+
+
+def _section(prompt, header):
+    """The lines under a '## ' header, up to the next blank line or header."""
+    lines = prompt.split("\n")
+    out = []
+    for line in lines[lines.index(header) + 1:]:
+        if not line or line.startswith("## "):
+            break
+        out.append(line)
+    return out
+
+
+def _client_with(text, stop_reason, tokens=(100, 50)):
+    """A FakeClient whose responses carry a stop_reason, as the real API's do."""
+
+    class Client(FakeClient):
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            resp = FakeResponse(text, *tokens)
+            resp.stop_reason = stop_reason
+            return resp
+
+    return Client(text=text)
+
+
+def _last_row():
+    return database.fetch(
+        "SELECT bias, source, no_trade_reason, raw_response FROM doctrines ORDER BY id DESC LIMIT 1"
+    )[0]
+
+
+# --- item 1: the pod menu --------------------------------------------------
+
+
+def test_fix3_prompt_offers_exactly_the_pod_menu():
+    prompt = doc.build_doctrine_prompt({"rsi_h1": 55})
+    assert config.DOCTRINE_POD_MENU == ("S1_FIXFADE", "S2_VWAPSNAP")
+    assert _section(prompt, "## AVAILABLE PODS") == ["  S1_FIXFADE, S2_VWAPSNAP"]
+    assert "S3_BASIS" not in prompt and "S4_NEWSBURST" not in prompt
+
+
+def test_fix3_pod_stats_section_lists_only_the_menu():
+    stats = {pod: {"trades": 3} for pod in config.POD_NAMES}
+    prompt = doc.build_doctrine_prompt({}, stats)
+    assert _section(prompt, "## POD PERFORMANCE") == [
+        "  S1_FIXFADE: {'trades': 3}", "  S2_VWAPSNAP: {'trades': 3}",
+    ]
+
+
+def test_fix3_the_active_example_enables_a_menu_pod():
+    assert '"enabled_pods": ["S1_FIXFADE"]' in doc.build_doctrine_prompt({})
+
+
+def test_fix3_pod_enum_is_not_narrowed_and_the_pod_agent_still_ignores_s4(caplog):
+    from exec_.pod_agent import build_supervisor
+
+    assert [p.value for p in PodEnum] == config.POD_NAMES  # every pod is still valid vocabulary
+    d = doc.parse_doctrine(json.dumps(valid_payload(enabled_pods=["S4_NEWSBURST"])), NOW)
+    assert d.bias == "LONG_ONLY" and {p.value for p in d.enabled_pods} == {"S4_NEWSBURST"}
+    with caplog.at_level(logging.WARNING):
+        enabled = build_supervisor(now_utc=lambda: NOW).update_from_doctrine(d)
+    assert enabled == set()  # today's behaviour, kept: S4 enables nothing
+    assert "unknown pod(s) ['S4_NEWSBURST']" in caplog.text
+
+
+# --- item 2: PAPER context -------------------------------------------------
+
+
+def test_fix3_paper_stage_adds_one_plain_sentence():
+    assert config.get_stage() is config.Stage.PAPER  # the stage this suite runs at
+    sentence = doc.PAPER_CONTEXT
+    assert _section(doc.build_doctrine_prompt({}), "## STAGE") == ["  " + sentence]
+    assert sentence.endswith(".") and ". " not in sentence  # one sentence
+    for part in ("simulated money", "no capital at risk", "kernel still enforces every limit",
+                 "track record", "still your call"):
+        assert part in sentence
+
+
+@pytest.mark.parametrize("stage", ["SHADOW", "MICRO", "SCALED"])
+def test_fix3_no_paper_sentence_above_paper(monkeypatch, stage):
+    monkeypatch.setattr(config, "get_stage", lambda: config.Stage(stage))
+    prompt = doc.build_doctrine_prompt({})
+    assert "## STAGE" not in prompt and doc.PAPER_CONTEXT not in prompt
+
+
+# --- item 3: what news_heat_z means ---------------------------------------
+
+
+def test_fix3_news_meaning_follows_the_state_block():
+    lines = doc.build_doctrine_prompt({"news_heat_z": 0.82, "session_label": "OVERLAP"}).split("\n")
+    i = lines.index("## STATE")
+    assert lines[i + 1:i + 5] == [
+        "  news_heat_z: 0.82",
+        "  session_label: OVERLAP",
+        "news_heat_z: 0 = normal news flow, +2 = unusually busy, -2 = unusually quiet",
+        "",
+    ]
+
+
+@pytest.mark.parametrize("state", [{}, {"news_heat_z": None}, {"rsi_h1": 55}])
+def test_fix3_no_news_meaning_without_a_news_value(state):
+    assert doc.NEWS_HEAT_Z_MEANING not in doc.build_doctrine_prompt(state)
+
+
+# --- item 4c: horizon guidance ---------------------------------------------
+
+
+def test_fix3_prompt_asks_for_horizons_of_at_least_the_floor():
+    prompt = doc.build_doctrine_prompt({})
+    assert "review_horizon_min: integer 15-120, at least 30: the posture is reviewed at most once every 30 minutes" in prompt
+    examples = [json.loads(line) for line in prompt.split("\n") if line.startswith("{")]
+    assert [e["review_horizon_min"] for e in examples] == [30, 30]
+    assert doc.FLAT_FALLBACK("x", "TEST").review_horizon_min == 15  # untouched: the fallback still says 15
+
+
+# --- item 4: the schedule, as pure functions -------------------------------
+
+
+@pytest.mark.parametrize("at, closed", [
+    (FRIDAY.replace(hour=20, minute=59), False),
+    (FRIDAY.replace(hour=21), True),
+    (MONDAY + timedelta(days=5, hours=12), True),  # Saturday
+    (SUNDAY.replace(hour=21, minute=59), True),
+    (SUNDAY.replace(hour=22), False),
+    (MONDAY, False),
+])
+def test_fix3_gold_weekend_window(at, closed):
+    assert doc.market_closed(at) is closed
+
+
+def test_fix3_a_configured_window_may_wrap_the_week(monkeypatch):
+    monkeypatch.setattr(config, "GOLD_WEEKEND_CLOSE_UTC", (6, 23, 0))  # Sunday 23:00
+    monkeypatch.setattr(config, "GOLD_WEEKEND_OPEN_UTC", (0, 1, 0))    # Monday 01:00
+    assert doc.market_closed(SUNDAY.replace(hour=23, minute=30)) is True
+    assert doc.market_closed(MONDAY + timedelta(minutes=30)) is True
+    assert doc.market_closed(MONDAY + timedelta(hours=1)) is False
+
+
+def test_fix3_next_market_open():
+    assert doc.next_market_open(FRIDAY.replace(hour=21, minute=30)) == SUNDAY.replace(hour=22)
+    assert doc.next_market_open(SUNDAY.replace(hour=22)) == SUNDAY.replace(hour=22) + timedelta(days=7)
+
+
+def _held(at, horizon):
+    return make_doctrine(ts=at, review_horizon_min=horizon)
+
+
+def test_fix3_plan_wake_decides_review_triage_or_wait():
+    m = lambda minutes: T + timedelta(minutes=minutes)  # noqa: E731
+    assert doc.plan_wake(T, None, None) == (doc.REVIEW, "no doctrine yet")
+    assert doc.plan_wake(m(15), _held(T, 120), T) == (doc.TRIAGE, "valid doctrine; triage first")
+    assert doc.plan_wake(m(58), _held(T, 60), T) == (doc.REVIEW, "doctrine expires at 11:00")
+    action, why = doc.plan_wake(m(13), _held(T, 15), T)  # in its last 2 minutes, but the floor holds
+    assert action == doc.WAIT and why == "doctrine expires at 10:15; the review floor holds until 10:30"
+    action, why = doc.plan_wake(m(20), _held(T, 15), T)
+    assert action == doc.WAIT and why.startswith("doctrine expired at 10:15")
+    assert doc.plan_wake(m(30), _held(T, 15), T) == (doc.REVIEW, "doctrine expired at 10:15")
+    pending = "triage 0.90 at 10:20"
+    assert doc.plan_wake(m(20), _held(T, 120), T, pending)[0] == doc.WAIT  # escalated, floor holds
+    assert doc.plan_wake(m(30), _held(T, 120), T, pending) == (doc.REVIEW, pending)
+
+
+def test_fix3_plan_wake_waits_while_closed_or_over_budget():
+    action, why = doc.plan_wake(FRIDAY.replace(hour=22), None, None)
+    assert action == doc.WAIT and why == "market closed until Sun 22:00 UTC"
+    doc._record_spend(config.DOCTRINE_DAILY_BUDGET_USD, T)
+    action, why = doc.plan_wake(T, None, None)
+    assert action == doc.WAIT and why == "daily doctrine budget spent ($1.50 of $1.50)"
+    assert doc.plan_wake(T + timedelta(days=1), None, None)[0] == doc.REVIEW  # a new UTC day
+
+
+def test_fix3_next_wake_never_sleeps_past_expiry_minus_the_margin():
+    assert doc.next_wake(T, _held(T, 60), T, 60) == T + timedelta(minutes=58)   # quiet cadence 60 -> 58
+    assert doc.next_wake(T, _held(T, 120), T, 15) == T + timedelta(minutes=15)  # cadence first
+    assert doc.next_wake(T + timedelta(minutes=13), _held(T, 15), T, 15) == T + timedelta(minutes=30)  # floor
+    assert doc.next_wake(FRIDAY.replace(hour=21), None, None, 15) == FRIDAY.replace(hour=22)  # closed: hourly
+    assert doc.next_wake(SUNDAY.replace(hour=21, minute=30), None, None, 15) == SUNDAY.replace(hour=22)
+
+
+# --- item 4: the agent loop on a simulated clock ---------------------------
+
+
+class _SimModel:
+    """Stands in for Anthropic on a simulated clock: the doctrine model answers
+    with a fixed horizon, triage with a score that may depend on the moment."""
+
+    def __init__(self, clock, horizon, triage_score, tokens):
+        self.clock, self.horizon, self.triage_score, self.tokens = clock, horizon, triage_score, tokens
+        self.messages = self
+        self.calls = []  # (sim time, "REVIEW" | "TRIAGE", request)
+
+    def create(self, **kwargs):
+        now = self.clock()
+        if kwargs["model"] == config.DOCTRINE_MODEL:
+            self.calls.append((now, "REVIEW", kwargs))
+            text = json.dumps(valid_payload(bias="BOTH", enabled_pods=["S1_FIXFADE"],
+                                            swing_signals_allowed=False, review_horizon_min=self.horizon))
+        else:
+            self.calls.append((now, "TRIAGE", kwargs))
+            text = self.triage_score(now)
+        resp = FakeResponse(text, *self.tokens)
+        resp.stop_reason = "end_turn"
+        return resp
+
+
+def simulate(monkeypatch, *, horizon, days=7, start=MONDAY,
+             triage_score=lambda now: "0.20", tokens=(1212, 265)):
+    """Run the real run_doctrine_agent over `days` of simulated time."""
+    sim = SimpleNamespace(now=start)
+    end = start + timedelta(days=days)
+    model = _SimModel(lambda: sim.now, horizon, triage_score, tokens)
+    issued, alerts, plans = [], [], []
+    real_plan = doc.plan_wake
+
+    def plan(now, held, last, pending=None):
+        decision = real_plan(now, held, last, pending)
+        plans.append((now, *decision))
+        return decision
+
+    def sleep(seconds):
+        sim.now += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(doc, "_utcnow", lambda: sim.now)
+    monkeypatch.setattr(doc, "_get_client", lambda: model)
+    monkeypatch.setattr(doc, "persist_doctrine", lambda d, source, raw_response=None: issued.append(d))
+    monkeypatch.setattr(doc, "_send_alert", alerts.append)
+    monkeypatch.setattr(doc, "plan_wake", plan)
+    doc.run_doctrine_agent(
+        sleep=sleep,
+        read_state=lambda: {"session_label": session_of(sim.now), "tick": sim.now.isoformat()},
+        holder=DoctrineHolder(persist=False),
+        should_stop=lambda: sim.now >= end,
+    )
+    return SimpleNamespace(start=start, end=end, model=model, issued=issued, alerts=alerts,
+                           reviews=[(t, why) for t, action, why in plans if action == doc.REVIEW])
+
+
+def expiry_gaps(run):
+    """
+    Open-market minutes with no valid doctrine, grouped into gaps. A gap is a
+    'floor gap' when it starts at a doctrine's expiry and ends no later than
+    the moment the floor let the next review run (or at the weekend close).
+    """
+    docs = sorted((d.ts, d.expires_at()) for d in run.issued)
+    starts = [ts for ts, _ in docs]
+    gaps, current = [], None
+    t = run.start
+    while t < run.end:
+        if not doc.market_closed(t):
+            i = bisect.bisect_right(starts, t) - 1
+            covered = i >= 0 and t <= docs[i][1]
+            if not covered and current is None:
+                current = {"from": t, "to": t, "after": docs[i] if i >= 0 else None}
+            elif not covered:
+                current["to"] = t
+            elif current is not None:
+                gaps.append(current)
+                current = None
+        elif current is not None:
+            current["closed"] = True
+            gaps.append(current)
+            current = None
+        t += timedelta(minutes=1)
+    if current is not None:
+        gaps.append(current)
+    floor = timedelta(minutes=config.DOCTRINE_MIN_REVIEW_MINUTES)
+    for gap in gaps:
+        issued_at = gap["after"][0] if gap["after"] else None
+        gap["floor"] = bool(issued_at) and (gap["to"] < issued_at + floor or gap.get("closed", False))
+        gap["minutes"] = int((gap["to"] - gap["from"]).total_seconds() // 60) + 1
+    return gaps
+
+
+def _reason_kind(why):
+    if why.startswith("no doctrine"):
+        return "no doctrine (start or reopening)"
+    if why.startswith("doctrine expired"):
+        return "expired, floor lifted"
+    if why.startswith("doctrine expires"):
+        return "last 2 minutes"
+    if why.startswith("triage"):
+        return "triage escalated"
+    return why
+
+
+def week_table(run):
+    """Per UTC day: full reviews by reason, triage calls, expiry gaps, est. cost."""
+    rows = []
+    day = run.start
+    while day < run.end:
+        nxt = day + timedelta(days=1)
+        in_day = lambda t: day <= t < nxt  # noqa: E731
+        reasons = {}
+        for t, why in run.reviews:
+            if in_day(t):
+                reasons[_reason_kind(why)] = reasons.get(_reason_kind(why), 0) + 1
+        calls = [(t, kind) for t, kind, _ in run.model.calls if in_day(t)]
+        gaps = [g for g in expiry_gaps(run) if in_day(g["from"])]
+        cost = sum(
+            doc._estimate_cost(*run.model.tokens, req["model"]) for t, _, req in run.model.calls if in_day(t)
+        )
+        rows.append({
+            "day": f"{day:%a %d %b}",
+            "open_hours": sum(not doc.market_closed(day + timedelta(minutes=m)) for m in range(1440)) / 60,
+            "reviews": sum(1 for _, kind in calls if kind == "REVIEW"),
+            "triage": sum(1 for _, kind in calls if kind == "TRIAGE"),
+            "reasons": reasons,
+            "gaps": len(gaps),
+            "gap_minutes": sum(g["minutes"] for g in gaps),
+            "unexplained_gaps": sum(1 for g in gaps if not g["floor"]),
+            "cost_usd": round(cost, 4),
+        })
+        day = nxt
+    return rows
+
+
+def test_fix3_simulated_week_with_15_minute_horizons(monkeypatch):
+    """ACCEPTANCE (item 4): a model that always answers with a 15-minute horizon."""
+    run = simulate(monkeypatch, horizon=15)
+    table = week_table(run)
+
+    assert not [t for t, _, _ in run.model.calls if doc.market_closed(t)]  # zero calls on the weekend
+    assert [row["reviews"] for row in table] == [48, 48, 48, 48, 42, 0, 4]  # Mon..Sun
+    assert all(row["reviews"] <= 48 for row in table)
+    assert all(row["triage"] == 0 for row in table)  # counted apart; a 15-min horizon leaves no room
+    assert all(row["unexplained_gaps"] == 0 for row in table)  # every expiry is a floor gap
+    reviews = [t for t, kind, _ in run.model.calls if kind == "REVIEW"]
+    assert all(b - a >= timedelta(minutes=30) for a, b in zip(reviews, reviews[1:]))
+    friday_last = max(t for t in reviews if t < SUNDAY)
+    assert friday_last == FRIDAY.replace(hour=20, minute=30)
+    assert min(t for t in reviews if t >= SUNDAY) == SUNDAY.replace(hour=22)  # first call at the reopening
+
+
+def test_fix3_triage_runs_while_a_doctrine_stands(monkeypatch):
+    """Item 4d: with prompt-compliant 60-minute horizons the cheap triage runs
+    between reviews, and a review happens only at the expiry margin or when
+    triage escalates (13:00-13:20 here)."""
+    escalate = lambda now: "0.90" if now.hour == 13 and now.minute < 20 else "0.20"  # noqa: E731
+    run = simulate(monkeypatch, horizon=60, days=1, triage_score=escalate)
+    table = week_table(run)[0]
+
+    assert table["triage"] > 0
+    assert set(table["reasons"]) == {"no doctrine (start or reopening)", "last 2 minutes", "triage escalated"}
+    assert table["gaps"] == 0  # a 60-minute horizon never lapses
+    assert table["reviews"] <= 48
+    # Triage runs only while a valid doctrine stands outside its last 2 minutes.
+    issued = sorted(run.issued, key=lambda d: d.ts)
+    margin = timedelta(minutes=config.DOCTRINE_EXPIRY_MARGIN_MINUTES)
+    for t, kind, _ in run.model.calls:
+        if kind == "TRIAGE":
+            standing = [d for d in issued if d.ts <= t][-1]
+            assert t < standing.expires_at() - margin
+
+
+def test_fix3_daily_budget_stops_reviews_alerts_once_and_lets_the_posture_expire(monkeypatch):
+    """Item 4e: 100k in + 2k out on Opus 5.5 is $0.44 a review, so the 4th crosses $1.50."""
+    run = simulate(monkeypatch, horizon=60, days=2, tokens=(100_000, 2_000))
+    reviews = [t for t, kind, _ in run.model.calls if kind == "REVIEW"]
+
+    monday = [t for t in reviews if t < MONDAY + timedelta(days=1)]
+    assert len(monday) == 4 and not [t for t, _, _ in run.model.calls if monday[-1] < t < MONDAY + timedelta(days=1)]
+    assert MONDAY + timedelta(days=1) in reviews  # 00:00 UTC: a new day, a new budget
+    assert len(run.alerts) == 2  # ONE per UTC day
+    assert "UTC 2026-11-16" in run.alerts[0] and "UTC 2026-11-17" in run.alerts[1]
+    last_monday = [d for d in run.issued if d.ts < MONDAY + timedelta(days=1)][-1]
+    holder = DoctrineHolder(persist=False)
+    holder.set(last_monday)
+    assert holder.current(MONDAY.replace(hour=12)).bias == "FLAT"  # expired to FLAT, as designed
+
+
+def test_fix3_the_agent_survives_a_failing_cycle(monkeypatch, caplog):
+    def broken(now, held, last, pending=None):
+        raise RuntimeError("planner exploded")
+
+    monkeypatch.setattr(doc, "plan_wake", broken)
+    sim = SimpleNamespace(now=MONDAY, sleeps=0)
+
+    def sleep(seconds):
+        sim.now += timedelta(seconds=seconds)
+        sim.sleeps += 1
+
+    monkeypatch.setattr(doc, "_utcnow", lambda: sim.now)
+    with caplog.at_level(logging.ERROR):
+        doc.run_doctrine_agent(sleep=sleep, read_state=dict, holder=DoctrineHolder(persist=False),
+                               should_stop=lambda: sim.sleeps >= 3)
+    assert caplog.text.count("cycle failed; continuing") == 3
+    assert sim.now == MONDAY + timedelta(hours=3)  # it keeps waking, at most hourly
+
+
+# --- item 5: Opus output ---------------------------------------------------
+
+
+def test_fix3_doctrine_call_uses_the_lowest_effort_and_room_to_think(monkeypatch):
+    client = _client_with(json.dumps(valid_payload()), "end_turn")
+    monkeypatch.setattr(doc, "_get_client", lambda: client)
+    doc.issue_doctrine({}, NOW)
+    sent = client.calls[0]
+    assert sent["model"] == "claude-opus-5-5"
+    assert sent["output_config"] == {"effort": "low"}
+    assert sent["max_tokens"] == config.DOCTRINE_MAX_TOKENS == 2048
+    assert "thinking" not in sent  # Opus 5.5 always thinks; trying to disable it is a 400
+
+
+def test_fix3_triage_sends_no_effort(monkeypatch):
+    client = _client_with("0.3", "end_turn")
+    monkeypatch.setattr(doc, "_get_client", lambda: client)
+    doc.triage({}, NOW)
+    assert client.calls[0]["model"] == config.TRIAGE_MODEL and "output_config" not in client.calls[0]
+
+
+def test_fix3_stop_reason_is_logged_on_every_call(monkeypatch, caplog):
+    monkeypatch.setattr(doc, "_get_client", lambda: _client_with(json.dumps(valid_payload()), "end_turn"))
+    with caplog.at_level(logging.INFO, logger="ai.doctrine"):
+        doc.issue_doctrine({}, NOW)
+        doc.triage({}, NOW)
+    assert "doctrine: usage" in caplog.text and "model=claude-opus-5-5 stop_reason=end_turn" in caplog.text
+    assert f"model={config.TRIAGE_MODEL} stop_reason=end_turn" in caplog.text
+
+
+# --- item 6: honest labels --------------------------------------------------
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_fix3_a_reply_cut_at_max_tokens_is_truncated_and_flat(monkeypatch, complete):
+    text = json.dumps(valid_payload()) if complete else '{"regime": "NEUTRAL", "bias": "LONG_ONLY", "convi'
+    monkeypatch.setattr(doc, "_get_client", lambda: _client_with(text, "max_tokens"))
+    d = doc.issue_doctrine({}, NOW)
+    assert d.bias == "FLAT"  # even a reply that happens to parse is not trusted once cut off
+    assert _last_row() == ("FLAT", "TRUNCATED", "model reply truncated at max_tokens=2048", text)
+
+
+def test_fix3_a_reply_with_no_usable_text_is_parse_fallback(monkeypatch):
+    monkeypatch.setattr(doc, "_get_client", lambda: _client_with(None, "refusal"))
+    assert doc.issue_doctrine({}, NOW).bias == "FLAT"
+    assert _last_row() == ("FLAT", "PARSE_FALLBACK", "empty model response", None)
+
+
+class _StatusError(Exception):
+    def __init__(self, status):
+        super().__init__(f"status {status}")
+        self.status_code = status
+
+
+@pytest.mark.parametrize("error, kind", [
+    (Exception("Error code: 400 - Your credit balance is too low to access the Anthropic API."), "credit"),
+    (_StatusError(401), "auth"),
+    (_StatusError(429), "rate"),
+    (TimeoutError("request timed out"), "network"),
+    (RuntimeError("something else"), "other"),
+])
+def test_fix3_api_failures_are_api_unavailable(monkeypatch, error, kind):
+    monkeypatch.setattr(doc, "_get_client", lambda: FakeClient(error=error))
+    assert doc.issue_doctrine({}, NOW).bias == "FLAT"
+    assert _last_row() == ("FLAT", "API_UNAVAILABLE", f"model call failed ({kind})", None)
+
+
+def test_fix3_our_own_cost_cap_is_api_unavailable_not_parse_fallback(no_network):
+    STATE.budget_spent_today = config.MAX_DAILY_COST + 1.0
+    assert doc.issue_doctrine({}, NOW).bias == "FLAT"
+    assert _last_row() == ("FLAT", "API_UNAVAILABLE", "daily cost cap reached; model not called", None)
+
+
+def test_fix3_unreadable_reply_is_still_parse_fallback(monkeypatch):
+    monkeypatch.setattr(doc, "_get_client", lambda: _client_with("not json at all", "end_turn"))
+    doc.issue_doctrine({}, NOW)
+    bias, source, _reason, raw = _last_row()
+    assert (bias, source, raw) == ("FLAT", "PARSE_FALLBACK", "not json at all")
+
+
+# --- item 7: real prices ---------------------------------------------------
+
+
+def test_fix3_doctrine_and_triage_cost_at_their_own_model_prices(monkeypatch):
+    monkeypatch.setattr(doc, "_get_client", lambda: _client_with(json.dumps(valid_payload()), "end_turn", (1000, 500)))
+    doc.issue_doctrine({}, NOW)
+    opus = 1000 / 1e6 * 4.0 + 500 / 1e6 * 20.0
+    assert STATE.budget_spent_today == pytest.approx(opus)
+
+    monkeypatch.setattr(doc, "_get_client", lambda: _client_with("0.3", "end_turn", (1000, 500)))
+    doc.triage({}, NOW)
+    sonnet = 1000 / 1e6 * 3.0 + 500 / 1e6 * 15.0
+    assert STATE.budget_spent_today == pytest.approx(opus + sonnet)
+    assert doc.spend_today(doc._utcnow()) == pytest.approx(opus + sonnet)  # the doctrine's own ledger
+
+
+def test_fix3_weekly_prose_costs_at_the_analyst_models_price(monkeypatch):
+    from fusion import learning_loop as loop
+
+    monkeypatch.setattr(loop, "_get_client", lambda: FakeClient(text="A quiet week."))
+    assert loop.write_prose("facts") == "A quiet week."
+    assert config.ANALYSIS_MODEL == "claude-fable-5"
+    assert STATE.budget_spent_today == pytest.approx(100 / 1e6 * 10.0 + 50 / 1e6 * 50.0)
+
+
+def test_fix3_an_unpriced_model_costs_at_the_highest_listed_rates(monkeypatch, caplog):
+    monkeypatch.setattr(config, "DOCTRINE_MODEL", "claude-not-in-the-table")
+    monkeypatch.setattr(doc, "_get_client", lambda: _client_with(json.dumps(valid_payload()), "end_turn", (1000, 500)))
+    with caplog.at_level(logging.WARNING, logger="ai.doctrine"):
+        doc.issue_doctrine({}, NOW)
+    assert STATE.budget_spent_today == pytest.approx(1000 / 1e6 * 10.0 + 500 / 1e6 * 50.0)
+    assert "no price for model" in caplog.text
+
+
+def test_fix3_the_flat_estimate_is_gone():
+    assert not hasattr(config, "ANALYSIS_COST_PER_MTOK_INPUT")
+    assert not hasattr(config, "ANALYSIS_COST_PER_MTOK_OUTPUT")

@@ -43,7 +43,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional, Set
+from typing import Any, Dict, List, Literal, NamedTuple, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -68,6 +68,10 @@ logger = logging.getLogger(__name__)
 SOURCE_FABLE = "FABLE"
 SOURCE_PARSE_FALLBACK = "PARSE_FALLBACK"
 SOURCE_EXPIRY_FALLBACK = "EXPIRY_FALLBACK"
+# Task FIX3 (plan F-37): no answer is not a parse failure. PARSE_FALLBACK now
+# means only "a reply arrived and could not be used".
+SOURCE_API_UNAVAILABLE = "API_UNAVAILABLE"  # no reply: credit, auth, rate, network, or our own cost cap
+SOURCE_TRUNCATED = "TRUNCATED"              # the reply stopped at max_tokens
 
 ACTIVE_SESSIONS = ("LONDON", "OVERLAP", "NY")
 
@@ -228,7 +232,7 @@ def _render_pod_stats(pod_stats: Optional[Dict[str, Any]]) -> str:
     if not pod_stats:
         return "no pod history"
     lines = []
-    for pod in config.POD_NAMES:
+    for pod in config.DOCTRINE_POD_MENU:  # Task FIX3: only the pods on offer
         stats = pod_stats.get(pod)
         lines.append(f"  {pod}: {stats}" if stats else f"  {pod}: no history")
     return "\n".join(lines)
@@ -270,6 +274,41 @@ def current_pod_stats() -> Optional[Dict[str, Any]]:
         return None
 
 
+# Task FIX3: what the news number means, printed under the STATE block when the
+# value is shown (sensors/news.py; Task FIX2 replaced the saturated news_heat).
+NEWS_HEAT_Z_MEANING = "news_heat_z: 0 = normal news flow, +2 = unusually busy, -2 = unusually quiet"
+
+# Task FIX3: one plain sentence at PAPER. It informs; the model still decides.
+PAPER_CONTEXT = (
+    "Stage PAPER: pods trade simulated money with no capital at risk, the risk kernel "
+    "still enforces every limit, and enabling the offered pods at PAPER is how the desk "
+    "builds the track record it needs; whether to enable them is still your call."
+)
+
+
+def _news_meaning(state: Dict[str, Any]) -> List[str]:
+    """The news_heat_z line, only when _render_dims shows a news_heat_z value."""
+    value = state.get("news_heat_z") if isinstance(state, dict) else None
+    shown = value is not None and not isinstance(value, (dict, list, set, tuple))
+    return [NEWS_HEAT_Z_MEANING] if shown else []
+
+
+def _paper_context() -> List[str]:
+    """
+    The PAPER sentence, when the stage is PAPER. Read from config.get_stage()
+    (the environment's stage): this module imports nothing from risk/, and an
+    environment stage of PAPER is always an effective stage of PAPER, because
+    a demotion only moves down and is floored at PAPER. The one case it misses,
+    SHADOW demoted to PAPER, omits the sentence: it can never appear where real
+    capital is at stake.
+    """
+    try:
+        paper = config.get_stage() is config.Stage.PAPER
+    except Exception:
+        paper = False
+    return ["", "## STAGE", "  " + PAPER_CONTEXT] if paper else []
+
+
 def build_doctrine_prompt(state: Dict[str, Any], pod_stats: Optional[Dict[str, Any]] = None) -> str:
     """
     The head-of-desk brief. Deliberately contains no price levels and no order
@@ -289,12 +328,14 @@ def build_doctrine_prompt(state: Dict[str, Any], pod_stats: Optional[Dict[str, A
             "",
             "## STATE",
             *dims,
+            *_news_meaning(state),
             "",
             "## POD PERFORMANCE",
             _render_pod_stats(pod_stats),
             "",
             "## AVAILABLE PODS",
-            "  " + ", ".join(config.POD_NAMES),
+            "  " + ", ".join(config.DOCTRINE_POD_MENU),
+            *_paper_context(),
             "",
             "## OUTPUT CONTRACT",
             "Reply with ONLY a single JSON object. No prose, no markdown fences.",
@@ -306,7 +347,9 @@ def build_doctrine_prompt(state: Dict[str, Any], pod_stats: Optional[Dict[str, A
             "  enabled_pods: array drawn ONLY from the pod names above (may be empty)",
             "  swing_signals_allowed: boolean",
             "  no_trade_reason: string or null (REQUIRED when bias is FLAT)",
-            "  review_horizon_min: integer 15-120",
+            f"  review_horizon_min: integer 15-120, at least {config.DOCTRINE_MIN_REVIEW_MINUTES}: "
+            f"the posture is reviewed at most once every {config.DOCTRINE_MIN_REVIEW_MINUTES} minutes, "
+            "so a shorter horizon only leaves the desk FLAT until then",
             "",
             "risk_multiplier can only REDUCE risk. It scales a size that has",
             "already been calculated and approved elsewhere. 1.0 is the ceiling,",
@@ -326,7 +369,7 @@ def build_doctrine_prompt(state: Dict[str, Any], pod_stats: Optional[Dict[str, A
                     "bias": "LONG_ONLY",
                     "conviction": 7,
                     "risk_multiplier": 0.6,
-                    "enabled_pods": [config.POD_NAMES[0]],
+                    "enabled_pods": [config.DOCTRINE_POD_MENU[0]],
                     "swing_signals_allowed": True,
                     "no_trade_reason": None,
                     "review_horizon_min": 30,
@@ -343,7 +386,7 @@ def build_doctrine_prompt(state: Dict[str, Any], pod_stats: Optional[Dict[str, A
                     "enabled_pods": [],
                     "swing_signals_allowed": False,
                     "no_trade_reason": "macro stress with no clear direction",
-                    "review_horizon_min": 15,
+                    "review_horizon_min": config.DOCTRINE_MIN_REVIEW_MINUTES,
                 }
             ),
         ]
@@ -369,11 +412,83 @@ def _get_client():
     )
 
 
-def _estimate_cost(input_tokens: int, output_tokens: int) -> float:
+def _model_prices(model: str) -> Tuple[float, float]:
+    """
+    Task FIX3: (input, output) USD per million tokens at the list price of
+    `model`, from config.MODEL_PRICES_USD_PER_MTOK. A model missing from the
+    table is costed at the highest rates listed: an unknown price brings the
+    caps closer, never further away. (This module's own copy: it imports
+    nothing from ai.analysis.)
+    """
+    table = config.MODEL_PRICES_USD_PER_MTOK
+    price = table.get(model)
+    if price is not None:
+        return float(price["input"]), float(price["output"])
+    logger.warning("doctrine: no price for model %r; costing at the highest listed rates", model)
     return (
-        input_tokens / 1_000_000 * config.ANALYSIS_COST_PER_MTOK_INPUT
-        + output_tokens / 1_000_000 * config.ANALYSIS_COST_PER_MTOK_OUTPUT
+        max(float(p["input"]) for p in table.values()),
+        max(float(p["output"]) for p in table.values()),
     )
+
+
+def _estimate_cost(input_tokens: int, output_tokens: int, model: str) -> float:
+    price_in, price_out = _model_prices(model)
+    return input_tokens / 1_000_000 * price_in + output_tokens / 1_000_000 * price_out
+
+
+def _utcnow() -> datetime:
+    """The agent's one clock seam (tests drive a simulated week through it)."""
+    return datetime.now(timezone.utc)
+
+
+# Task FIX3: what this module's model calls (doctrine + triage) cost on the
+# current UTC day, for config.DOCTRINE_DAILY_BUDGET_USD. In-process: a restart
+# starts the day at $0 again (plan A4's durable ledger closes that gap).
+_spend_lock = threading.Lock()
+_spend_day = None
+_spend_usd = 0.0
+
+
+def _record_spend(cost: float, at: datetime) -> None:
+    global _spend_day, _spend_usd
+    with _spend_lock:
+        if _spend_day != at.date():
+            _spend_day, _spend_usd = at.date(), 0.0
+        _spend_usd += cost
+
+
+def spend_today(now_utc: datetime) -> float:
+    """USD this module's calls cost on now_utc's UTC day."""
+    with _spend_lock:
+        return _spend_usd if _spend_day == now_utc.date() else 0.0
+
+
+class _Reply(NamedTuple):
+    """
+    One model call's outcome (Task FIX3). `failure` is None for a complete
+    reply; otherwise it is the doctrines.source label the call earned
+    (API_UNAVAILABLE or TRUNCATED) and `reason` says why in plain words.
+    """
+    text: Optional[str]
+    failure: Optional[str] = None
+    reason: Optional[str] = None
+
+
+def _api_failure_kind(exc: BaseException) -> str:
+    """credit / auth / rate / network / other: the classes ai/analysis.py alerts on, plus network."""
+    if "credit balance" in str(exc).lower():
+        return "credit"
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status in (401, 403):
+        return "auth"
+    if status == 429:
+        return "rate"
+    name = type(exc).__name__.lower()
+    if isinstance(exc, (TimeoutError, ConnectionError)) or "timeout" in name or "connection" in name:
+        return "network"
+    return "other"
 
 
 def _response_text(resp) -> Optional[str]:
@@ -388,39 +503,57 @@ def _response_text(resp) -> Optional[str]:
     return "".join(parts) if parts else None
 
 
-def _call_model(prompt: str, model: str, max_tokens: int, label: str) -> Optional[str]:
+def _call_model(
+    prompt: str, model: str, max_tokens: int, label: str, effort: Optional[str] = None
+) -> _Reply:
     """
-    One guarded call. Returns the raw text or None; never raises (INVARIANT 6).
-    Budget is checked BEFORE the call and accumulated after it.
+    One guarded call; never raises (INVARIANT 6). Budget is checked BEFORE the
+    call and accumulated after it, at the list price of `model` (Task FIX3).
+
+    Task FIX3: the reply says why there is no usable text, so the caller can
+    record the honest label (plan F-37): API_UNAVAILABLE when no reply came
+    (credit, auth, rate, network, or our own daily cost cap) and TRUNCATED when
+    the reply stopped at max_tokens. stop_reason is logged on every call;
+    `effort` becomes output_config.effort.
     """
     if STATE.budget_spent_today > config.MAX_DAILY_COST:
         logger.error(
             "%s: daily budget cap reached (spent=$%.4f > cap=$%.4f); not calling",
             label, STATE.budget_spent_today, config.MAX_DAILY_COST,
         )
-        return None
+        return _Reply(None, SOURCE_API_UNAVAILABLE, "daily cost cap reached; model not called")
 
+    request: Dict[str, Any] = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if effort:
+        request["output_config"] = {"effort": effort}
     try:
         client = _get_client()
-        resp = client.messages.create(
-            model=model,
-            max_tokens=max_tokens,
-            messages=[{"role": "user", "content": prompt}],
-        )
+        resp = client.messages.create(**request)
     except Exception as exc:
-        logger.error("%s: API call failed (%s)", label, exc, exc_info=True)
-        return None
+        kind = _api_failure_kind(exc)
+        logger.error("%s: API call failed [%s] (%s)", label, kind, exc, exc_info=True)
+        return _Reply(None, SOURCE_API_UNAVAILABLE, f"model call failed ({kind})")
 
     usage = getattr(resp, "usage", None)
     input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
     output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
-    cost = _estimate_cost(input_tokens, output_tokens)
+    cost = _estimate_cost(input_tokens, output_tokens, model)
     STATE.budget_spent_today += cost
+    _record_spend(cost, _utcnow())
+    stop_reason = getattr(resp, "stop_reason", None)
     logger.info(
-        "%s: usage in=%d out=%d est_cost=$%.4f budget_spent=$%.4f",
-        label, input_tokens, output_tokens, cost, STATE.budget_spent_today,
+        "%s: usage in=%d out=%d est_cost=$%.4f budget_spent=$%.4f model=%s stop_reason=%s",
+        label, input_tokens, output_tokens, cost, STATE.budget_spent_today, model, stop_reason,
     )
-    return _response_text(resp)
+    text = _response_text(resp)
+    if stop_reason == "max_tokens":
+        logger.error("%s: reply cut off at max_tokens=%d; it counts as no answer", label, max_tokens)
+        return _Reply(text, SOURCE_TRUNCATED, f"model reply truncated at max_tokens={max_tokens}")
+    return _Reply(text)
 
 
 # ==========================================================================
@@ -499,13 +632,20 @@ def issue_doctrine(
     doctrine, persisted as such so the silence is visible later.
     """
     prompt = build_doctrine_prompt(state, pod_stats)
-    raw = _call_model(prompt, config.DOCTRINE_MODEL, config.DOCTRINE_MAX_TOKENS, "doctrine")
+    reply = _call_model(
+        prompt, config.DOCTRINE_MODEL, config.DOCTRINE_MAX_TOKENS, "doctrine",
+        effort=config.DOCTRINE_EFFORT,
+    )
 
-    if raw is None:
-        doctrine = FLAT_FALLBACK("model call failed or budget exhausted", SOURCE_PARSE_FALLBACK, now_utc)
-        persist_doctrine(doctrine, SOURCE_PARSE_FALLBACK, raw_response=None)
+    if reply.failure is not None:
+        # Task FIX3 (plan F-37): no answer (API_UNAVAILABLE) or a cut-off one
+        # (TRUNCATED, its partial text kept as evidence). FLAT either way, under
+        # the label that says why.
+        doctrine = FLAT_FALLBACK(reply.reason, reply.failure, now_utc)
+        persist_doctrine(doctrine, reply.failure, raw_response=reply.text)
         return doctrine
 
+    raw = reply.text  # None when a reply arrived with no text: parsed below as FLAT
     doctrine = parse_doctrine(raw, now_utc)
     # A FLAT doctrine carrying a no_trade_reason the model never wrote is a
     # fallback; anything else validated as issued.
@@ -638,11 +778,12 @@ def triage(state_delta: Dict[str, Any], now_utc: datetime) -> float:
     stay quiet: the cost of a needless Fable call is cents, the cost of missing
     a regime break is the account.
     """
-    raw = _call_model(
+    reply = _call_model(
         build_triage_prompt(state_delta), config.TRIAGE_MODEL, config.TRIAGE_MAX_TOKENS, "triage"
     )
+    raw = reply.text if reply.failure is None else None
     if raw is None:
-        logger.warning("triage: call failed; escalating (score=1.0)")
+        logger.warning("triage: call failed (%s); escalating (score=1.0)", reply.reason or "no text in the reply")
         return 1.0
 
     try:
@@ -683,55 +824,216 @@ def state_delta(current: Dict[str, Any], previous: Optional[Dict[str, Any]]) -> 
     }
 
 
-def run_doctrine_agent() -> None:
+# --------------------------------------------------------------------------
+# Task FIX3: the review schedule. Pure functions of the clock and the held
+# doctrine, so a simulated week can be checked without waiting one out.
+# --------------------------------------------------------------------------
+
+REVIEW = "REVIEW"  # a full review: the expensive model call
+TRIAGE = "TRIAGE"  # a valid doctrine stands: ask the cheap model whether anything changed
+WAIT = "WAIT"      # no model call this wake
+
+
+def _week_minute(weekday: int, hour: int, minute: int) -> int:
+    return weekday * 1440 + hour * 60 + minute
+
+
+def market_closed(now_utc: datetime) -> bool:
+    """True inside gold's weekend: config.GOLD_WEEKEND_CLOSE_UTC (Friday 21:00)
+    up to config.GOLD_WEEKEND_OPEN_UTC (Sunday 22:00), UTC."""
+    at = _week_minute(now_utc.weekday(), now_utc.hour, now_utc.minute)
+    close = _week_minute(*config.GOLD_WEEKEND_CLOSE_UTC)
+    reopen = _week_minute(*config.GOLD_WEEKEND_OPEN_UTC)
+    if close <= reopen:
+        return close <= at < reopen
+    return at >= close or at < reopen  # a window that wraps the week boundary
+
+
+def next_market_open(now_utc: datetime) -> datetime:
+    """The next end of the weekend window, strictly after now_utc."""
+    monday = (now_utc - timedelta(days=now_utc.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    reopen = monday + timedelta(minutes=_week_minute(*config.GOLD_WEEKEND_OPEN_UTC))
+    return reopen if reopen > now_utc else reopen + timedelta(days=7)
+
+
+def _review_due(now_utc: datetime, held: Optional[Doctrine], pending: Optional[str]) -> Optional[str]:
+    """Why a full review is due now, or None while a valid doctrine stands quietly."""
+    if pending:
+        return pending
+    if held is None:
+        return "no doctrine yet"
+    expires = held.expires_at()
+    if now_utc > expires:
+        return f"doctrine expired at {expires:%H:%M}"
+    if now_utc >= expires - timedelta(minutes=config.DOCTRINE_EXPIRY_MARGIN_MINUTES):
+        return f"doctrine expires at {expires:%H:%M}"
+    return None
+
+
+def plan_wake(
+    now_utc: datetime,
+    held: Optional[Doctrine],
+    last_review_at: Optional[datetime],
+    pending: Optional[str] = None,
+) -> Tuple[str, str]:
     """
-    Wake on cadence, triage the delta, and re-issue when it matters.
+    What one wake may do before any call: (REVIEW | TRIAGE | WAIT, reason).
+
+      WAIT    the market is closed, the day's doctrine budget is spent, or a
+              review is due but config.DOCTRINE_MIN_REVIEW_MINUTES have not
+              passed since the last one (the floor: a FLAT gap is acceptable,
+              a cost spike is not)
+      REVIEW  a review is due (no valid doctrine, the doctrine is in its last
+              config.DOCTRINE_EXPIRY_MARGIN_MINUTES, or a triage escalation the
+              floor deferred) and the floor allows it
+      TRIAGE  a valid doctrine stands: the cheap model decides whether the
+              state changed enough to review it early
+    """
+    if market_closed(now_utc):
+        return WAIT, f"market closed until {next_market_open(now_utc):%a %H:%M} UTC"
+    spent = spend_today(now_utc)
+    if spent >= config.DOCTRINE_DAILY_BUDGET_USD:
+        return WAIT, f"daily doctrine budget spent (${spent:.2f} of ${config.DOCTRINE_DAILY_BUDGET_USD:.2f})"
+    due = _review_due(now_utc, held, pending)
+    if due is None:
+        return TRIAGE, "valid doctrine; triage first"
+    floor_at = None if last_review_at is None else (
+        last_review_at + timedelta(minutes=config.DOCTRINE_MIN_REVIEW_MINUTES)
+    )
+    if floor_at is not None and now_utc < floor_at:
+        return WAIT, f"{due}; the review floor holds until {floor_at:%H:%M}"
+    return REVIEW, due
+
+
+def next_wake(
+    now_utc: datetime,
+    held: Optional[Doctrine],
+    last_review_at: Optional[datetime],
+    cadence_min: int,
+    pending: Optional[str] = None,
+) -> datetime:
+    """
+    When to wake next: at most `cadence_min` away and never past the doctrine's
+    expiry minus the margin. When a review is due but the floor holds, exactly
+    when the floor lifts. While the market is closed or the budget is spent, at
+    the reopening or midnight UTC, and at least every
+    config.DOCTRINE_CADENCE_QUIET_MIN.
+    """
+    longest = now_utc + timedelta(minutes=config.DOCTRINE_CADENCE_QUIET_MIN)
+    if market_closed(now_utc):
+        return min(next_market_open(now_utc), longest)
+    if spend_today(now_utc) >= config.DOCTRINE_DAILY_BUDGET_USD:
+        midnight = (now_utc + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        return min(midnight, longest)
+
+    wake = now_utc + timedelta(minutes=cadence_min)
+    if held is not None and now_utc <= held.expires_at():
+        wake = min(wake, held.expires_at() - timedelta(minutes=config.DOCTRINE_EXPIRY_MARGIN_MINUTES))
+    if _review_due(now_utc, held, pending) is not None and last_review_at is not None:
+        floor_at = last_review_at + timedelta(minutes=config.DOCTRINE_MIN_REVIEW_MINUTES)
+        if floor_at > now_utc:
+            wake = floor_at
+    return max(wake, now_utc + timedelta(seconds=1))
+
+
+def _send_alert(text: str) -> None:
+    """Best-effort Telegram; never raises. Imported lazily: ops imports this module lazily too."""
+    try:
+        from ops.telegram_bot import send_alert
+
+        send_alert(text)
+    except Exception:
+        logger.warning("doctrine: Telegram alert failed", exc_info=True)
+
+
+def run_doctrine_agent(*, sleep=time.sleep, read_state=None, holder=None, should_stop=None) -> None:
+    """
+    Wake on schedule, triage while a doctrine stands, and run a full review
+    only when one is due (Task FIX3).
+
+    WHY TRIAGE NEVER RAN BEFORE (TROUBLESHOOT_2026-11-13 #3): the old loop slept
+    a full cadence after every pass, so at every wake `elapsed >= cadence` was
+    already true and the pass went straight to a full review. Triage ran only
+    on the one wake a day when the cadence lengthened (15 -> 60 min at the NY
+    close): one triage call a day against ~65 full reviews (8 in 5-12 Nov).
+    The decision now hangs on the doctrine, not on the cadence (plan_wake):
+      * gold's weekend: no call; the standing doctrine expires to FLAT
+      * the day's doctrine budget spent: no call until 00:00 UTC, ONE alert
+      * a valid doctrine: triage; a full review only if triage escalates
+      * a review is due (none, expired, or in its last 2 minutes): a full
+        review, but never sooner than DOCTRINE_MIN_REVIEW_MINUTES after the
+        last one
+      * never sleep past the doctrine's expiry minus the margin (next_wake)
 
     Survival contract: any exception in a cycle is logged and swallowed, and
     the loop continues (INVARIANT 6). backend.py registers this as kind="loop"
-    in Task 16 — this module does not touch the registry.
+    and calls it with no arguments; the keyword arguments let tests drive a
+    simulated week (with _utcnow and _get_client replaced).
     """
+    holder = holder if holder is not None else HOLDER
+    read_state = read_state if read_state is not None else (lambda: STATE.market_data)
     logger.info(
-        "doctrine agent starting: cadence active=%smin quiet=%smin, triage threshold=%s",
+        "doctrine agent starting: cadence active=%smin quiet=%smin, review floor=%smin, "
+        "triage threshold=%s, daily budget=$%.2f, closed %s -> %s UTC",
         config.DOCTRINE_CADENCE_ACTIVE_MIN,
         config.DOCTRINE_CADENCE_QUIET_MIN,
+        config.DOCTRINE_MIN_REVIEW_MINUTES,
         config.TRIAGE_THRESHOLD,
+        config.DOCTRINE_DAILY_BUDGET_USD,
+        config.GOLD_WEEKEND_CLOSE_UTC,
+        config.GOLD_WEEKEND_OPEN_UTC,
     )
     last_issued_at: Optional[datetime] = None
     last_issued_state: Optional[Dict[str, Any]] = None
+    pending: Optional[str] = None  # a triage escalation the floor deferred
+    last_wait: Optional[str] = None
+    budget_alerted_on = None
 
-    while True:
-        sleep_minutes = config.DOCTRINE_CADENCE_QUIET_MIN
+    while not (should_stop is not None and should_stop()):
+        wake_at = _utcnow() + timedelta(minutes=config.DOCTRINE_CADENCE_QUIET_MIN)
         try:
-            now = datetime.now(timezone.utc)
-            state = dict(STATE.market_data)
-            sleep_minutes = cadence_minutes(state)
+            now = _utcnow()
+            state = dict(read_state())
+            action, why = plan_wake(now, holder.get_held(), last_issued_at, pending)
 
-            elapsed = (
-                None if last_issued_at is None
-                else (now - last_issued_at).total_seconds() / 60.0
-            )
-            cadence_due = elapsed is None or elapsed >= sleep_minutes
-
-            score = 0.0
-            if not cadence_due:
+            if action == TRIAGE:
                 score = triage(state_delta(state, last_issued_state), now)
+                if score >= config.TRIAGE_THRESHOLD:
+                    logger.info("doctrine: triage %.2f >= %.2f; the state changed", score, config.TRIAGE_THRESHOLD)
+                    pending = f"triage {score:.2f} at {now:%H:%M}"
+                    action, why = plan_wake(now, holder.get_held(), last_issued_at, pending)
+                else:
+                    logger.info("doctrine: triage %.2f below threshold; holding posture", score)
 
-            if cadence_due or score >= config.TRIAGE_THRESHOLD:
-                # Task 23: the ONE modified line. current_pod_stats() is
-                # guarded and returns None when no provider is installed, so
-                # this is identical to the previous call until backend.py
-                # wires the learning loop in.
+            if action == REVIEW:
+                logger.info("doctrine: full review (%s)", why)
                 doctrine = issue_doctrine(state, now, current_pod_stats())
-                HOLDER.set(doctrine)
+                holder.set(doctrine)
                 last_issued_at = now
                 last_issued_state = state
-            else:
-                logger.info("doctrine: triage %.2f below threshold; holding posture", score)
+                pending = None
+                last_wait = None
+            elif action == WAIT and why != last_wait:
+                logger.info("doctrine: no model call (%s)", why)
+                last_wait = why
+
+            spent = spend_today(now)
+            if spent >= config.DOCTRINE_DAILY_BUDGET_USD and budget_alerted_on != now.date():
+                budget_alerted_on = now.date()
+                logger.error("doctrine: daily budget reached ($%.2f of $%.2f)", spent, config.DOCTRINE_DAILY_BUDGET_USD)
+                _send_alert(
+                    f"NEXUS: doctrine budget reached (${spent:.2f} of "
+                    f"${config.DOCTRINE_DAILY_BUDGET_USD:.2f}, UTC {now:%Y-%m-%d}). No more posture "
+                    "reviews until 00:00 UTC; the current posture expires to FLAT."
+                )
+
+            wake_at = next_wake(now, holder.get_held(), last_issued_at, cadence_minutes(state), pending)
         except Exception:
             logger.exception("doctrine agent: cycle failed; continuing")
 
-        time.sleep(max(1, int(sleep_minutes)) * 60)
+        sleep(max(1.0, (wake_at - _utcnow()).total_seconds()))
 
 
 # ==========================================================================

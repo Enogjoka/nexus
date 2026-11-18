@@ -487,9 +487,15 @@ def write_prose(facts: str) -> Optional[str]:
     usage = getattr(resp, "usage", None)
     input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
     output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+    # Task FIX3: the list price of the model this call used; an unpriced model
+    # is costed at the highest listed rates (config.MODEL_PRICES_USD_PER_MTOK).
+    table = config.MODEL_PRICES_USD_PER_MTOK
+    price = table.get(config.ANALYSIS_MODEL) or {
+        side: max(p[side] for p in table.values()) for side in ("input", "output")
+    }
     cost = (
-        input_tokens / 1_000_000 * config.ANALYSIS_COST_PER_MTOK_INPUT
-        + output_tokens / 1_000_000 * config.ANALYSIS_COST_PER_MTOK_OUTPUT
+        input_tokens / 1_000_000 * price["input"]
+        + output_tokens / 1_000_000 * price["output"]
     )
     STATE.budget_spent_today += cost
     logger.info(

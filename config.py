@@ -110,14 +110,9 @@ OFFERED_ANCHORS = [
     "D1_EMA20", "D1_EMA50", "D1_SWING_HIGH", "D1_SWING_LOW",
     "SESSION_HIGH", "SESSION_LOW",
 ]
-# Estimated USD cost per 1M tokens, used ONLY to accumulate the daily budget
-# guard (STATE.budget_spent_today) — approximate, not a billing source of truth.
-# Task FIX1: ai/analysis.py no longer uses these (it prices by model from
-# MODEL_PRICES_USD_PER_MTOK). They remain for the callers that still read them:
-# ai/doctrine.py (doctrine + triage) and fusion/learning_loop.py (weekly prose),
-# until the doctrine amendment / plan A4 moves them to the table.
-ANALYSIS_COST_PER_MTOK_INPUT = 3.0
-ANALYSIS_COST_PER_MTOK_OUTPUT = 15.0
+# Task FIX3: the flat $3/$15 estimate (ANALYSIS_COST_PER_MTOK_INPUT/OUTPUT) is
+# gone. Every caller — analyst, doctrine, triage, weekly prose — now prices a
+# call at the list price of the model it called (MODEL_PRICES_USD_PER_MTOK).
 
 # SWING MASTER SWITCH (Task FIX1) — the operator's own lock on the swing path.
 # ai/analysis.py checks it at the top of every cycle, BEFORE the doctrine gate
@@ -369,17 +364,37 @@ KERNEL_EQUITY_FLOOR = 100.0   # below this something is deeply wrong
 # The head-of-desk emits a Doctrine (enums + bounded floats), never an order.
 # Every failure path degrades to FLAT: silence is safe, guessing is not.
 POD_NAMES = ["S1_FIXFADE", "S2_VWAPSNAP", "S3_BASIS", "S4_NEWSBURST"]
+# Task FIX3: the pods the head of desk is OFFERED — registered live AND able to
+# fire. S3_BASIS has no basis feed (no spot leg) and S4_NEWSBURST is tick-native
+# and not registered (exec_/pod_agent.py). POD_NAMES stays the full vocabulary a
+# doctrine may name; a pod outside this menu is still ignored by the pod agent.
+DOCTRINE_POD_MENU = ("S1_FIXFADE", "S2_VWAPSNAP")
 # Task FIX1: the posture call moves from claude-fable-5 ($10/$50 per MTok) to
 # claude-opus-5-5 ($4/$20), the current Opus ID. The doctrine was 99.4% of
 # spend at ~65 calls a day (TROUBLESHOOT_2026-11-13 Q1). Triage and the analyst
 # keep their models.
 DOCTRINE_MODEL = "claude-opus-5-5"
-DOCTRINE_MAX_TOKENS = 1000
+# Task FIX3: Opus 5.5 always thinks, and thinking tokens count against
+# max_tokens. The old 1,000 cap left room, but not much margin: under it the
+# Fable doctrine used a median of 264 output tokens (p99 405, max 467) in the
+# week to 13 Nov. 2,048 is 4x that worst case at the lowest effort, while a
+# reply that actually used it all still finishes inside the 60 s timeout and
+# costs at most $0.04. A reply that does hit it is recorded TRUNCATED -> FLAT.
+DOCTRINE_MAX_TOKENS = 2048
+DOCTRINE_EFFORT = "low"            # the lowest output_config.effort the API offers
 DOCTRINE_TIMEOUT_SECONDS = 60
 # Cadence follows the clock: pods only matter when the book is active.
 DOCTRINE_CADENCE_ACTIVE_MIN = 15   # LONDON / OVERLAP / NY
 DOCTRINE_CADENCE_QUIET_MIN = 60    # ASIA / OFF
-# Sonnet scores 0-1 whether a state change is worth waking Fable for.
+# Task FIX3: the review schedule (ai/doctrine.py run_doctrine_agent).
+DOCTRINE_MIN_REVIEW_MINUTES = 30   # floor between two full reviews; the prompt asks for horizons >= this
+DOCTRINE_EXPIRY_MARGIN_MINUTES = 2 # wake by (expiry - margin); a doctrine this close to expiry is reviewed
+DOCTRINE_DAILY_BUDGET_USD = 1.50   # doctrine + triage spend per UTC day; then no more calls until 00:00 UTC
+# Gold's weekend, UTC, as (weekday Mon=0, hour, minute): no model call from
+# Friday 21:00 to Sunday 22:00. The standing doctrine expires to FLAT.
+GOLD_WEEKEND_CLOSE_UTC = (4, 21, 0)
+GOLD_WEEKEND_OPEN_UTC = (6, 22, 0)
+# Sonnet scores 0-1 whether a state change is worth a full review.
 TRIAGE_THRESHOLD = 0.5
 TRIAGE_MAX_TOKENS = 200
 
