@@ -174,3 +174,61 @@ def test_regime_range():
     close = 2000.0 + 15.0 * np.sin(2 * np.pi * t / 35.0)
     df = _make_ohlcv(close)
     assert compute_regime(df) == "RANGE"
+
+
+# --------------------------------------------------------------------------
+# Task FIX2: an anomaly bar is logged once per process, not once per poll
+# --------------------------------------------------------------------------
+
+
+class _NoDbConn:
+    """Just enough connection for persist_candles once execute_values is stubbed."""
+
+    class _Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def cursor(self):
+        return self._Cursor()
+
+    def commit(self):
+        pass
+
+
+def test_an_anomaly_bar_is_logged_once_per_process_but_still_stored_every_poll(monkeypatch, caplog):
+    import logging
+
+    from data import gold_agent
+
+    stored = []
+    monkeypatch.setattr(gold_agent, "execute_values", lambda cur, sql, rows: stored.append(rows))
+    monkeypatch.setattr(gold_agent, "_reported_anomalies", set())
+    df = _make_ohlcv(np.array([2000.0, 2000.0, 2000.0, 2100.0, 2100.0]))  # bar 3 is +5%
+
+    with caplog.at_level(logging.WARNING, logger="data.gold_agent"):
+        for _ in range(5):  # five polls re-scanning the same window
+            gold_agent.persist_candles(_NoDbConn(), "GC=F", "1h", df)
+
+    assert caplog.text.count("anomaly detected") == 1
+    assert len(stored) == 5 and all(rows[3][-1] is True for rows in stored)  # still flagged every time
+
+
+def test_a_new_anomaly_bar_or_timeframe_is_still_reported(monkeypatch, caplog):
+    import logging
+
+    from data import gold_agent
+
+    monkeypatch.setattr(gold_agent, "execute_values", lambda cur, sql, rows: None)
+    monkeypatch.setattr(gold_agent, "_reported_anomalies", set())
+    first = _make_ohlcv(np.array([2000.0, 2000.0, 2000.0, 2100.0, 2100.0]))
+    second = _make_ohlcv(np.array([2000.0, 2000.0, 2000.0, 2100.0, 2100.0, 2250.0]))  # a new +7% bar
+
+    with caplog.at_level(logging.WARNING, logger="data.gold_agent"):
+        gold_agent.persist_candles(_NoDbConn(), "GC=F", "1h", first)
+        gold_agent.persist_candles(_NoDbConn(), "GC=F", "1h", second)   # old bar silent, new bar logged
+        gold_agent.persist_candles(_NoDbConn(), "DX-Y.NYB", "1h", first)  # another symbol is its own bar
+
+    assert caplog.text.count("anomaly detected") == 3

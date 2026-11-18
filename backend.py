@@ -134,15 +134,25 @@ AGENTS: List[Agent] = [
 
 _RESTART_WINDOW_SECONDS = 3600.0
 
-# Sensor freshness for the ops heartbeat: name -> (table, column). The three
-# tables without a `ts` column are measured by fetched_at (plan F-44).
+# Sensor freshness for the ops heartbeat: name -> where its age comes from. The
+# names are the keys of ops_heartbeats.sensors and stay fixed (the Observatory
+# reads them).
+#   ("state", key)         Task FIX2: the sensor's own LAST SUCCESSFUL POLL, which
+#                          it records in-process as
+#                          STATE.market_data[key]["last_success_at"]. Used where
+#                          no column moves with each poll: macro_observations.ts
+#                          is an observation DATE (the age was null in every
+#                          heartbeat), and econ_events.fetched_at only moves when
+#                          a new event appears (68 h shown while polling every 4 h).
+#                          Never succeeded since boot -> age since boot.
+#   ("table", table, col)  the newest row of a table that moves with every poll.
 HEARTBEAT_SENSORS = {
-    "candles": ("candles", "ts"),
-    "state_vectors": ("state_vectors", "ts"),
-    "macro_observations": ("macro_observations", "ts"),
-    "cot_reports": ("cot_reports", "fetched_at"),
-    "econ_events": ("econ_events", "fetched_at"),
-    "news_articles": ("news_articles", "fetched_at"),
+    "candles": ("table", "candles", "ts"),
+    "state_vectors": ("table", "state_vectors", "ts"),
+    "macro_observations": ("state", "macro"),
+    "cot_reports": ("table", "cot_reports", "fetched_at"),
+    "econ_events": ("state", "calendar"),
+    "news_articles": ("state", "news"),
 }
 
 
@@ -209,6 +219,31 @@ def _query_one(cur, sql: str, params=()) -> Optional[tuple]:
 
 def _age_s(now: datetime, then: Optional[datetime]) -> Optional[int]:
     return int((now - then).total_seconds()) if isinstance(then, datetime) else None
+
+
+def sensor_last_success(key: str) -> Optional[datetime]:
+    """
+    A sensor's own record of its last successful poll:
+    STATE.market_data[key]["last_success_at"], an ISO string (or a datetime).
+    None when the sensor has not succeeded since boot, or the record is absent
+    or unreadable.
+    """
+    record = STATE.get_market_data(key)
+    value = record.get("last_success_at") if isinstance(record, dict) else None
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def sensor_success_age_s(now: datetime, key: str, boot_utc: datetime) -> Optional[int]:
+    """Seconds since the sensor's last successful poll; since boot when it has
+    not succeeded yet, so a sensor dead from startup still ages visibly."""
+    return _age_s(now, sensor_last_success(key) or boot_utc)
 
 
 def prune_heartbeats(cur, now: datetime) -> None:
@@ -907,7 +942,11 @@ class Supervisor:
                     doctrine_ts, doctrine_bias, doctrine_source = newest or (None, None, None)
 
                     sensors: Dict[str, Optional[int]] = {}
-                    for name, (table, column) in HEARTBEAT_SENSORS.items():
+                    for name, source in HEARTBEAT_SENSORS.items():
+                        if source[0] == "state":
+                            sensors[name] = sensor_success_age_s(now, source[1], self._boot_utc)
+                            continue
+                        _kind, table, column = source
                         # Identifiers come from the constant map above, never input.
                         freshest = _query_one(cur, f"SELECT max({column}) FROM {table}")
                         sensors[name] = _age_s(now, freshest[0] if freshest else None)

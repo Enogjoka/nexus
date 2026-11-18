@@ -63,7 +63,7 @@ def make_full_state():
             "curve_2s10s": 0.25, "breakeven_10y": 2.3,
         },
         "positioning": {"cot_mm_net": 124831.0, "cot_mm_net_pctile": 48.72, "comex_coverage": 20.0},
-        "news_heat": 0.75,
+        "news_heat_z": 1.37,
         "upcoming_events": [
             {"minutes_until": 10.0, "impact": "LOW", "name": "noise"},
             {"minutes_until": 45.0, "impact": "HIGH", "name": "CPI"},
@@ -108,7 +108,7 @@ def test_assemble_full_state_every_dim_exact():
     assert vector["cot_mm_net_pctile"] == 48.72
     assert vector["comex_coverage"] == 20.0
     # L4 / L5
-    assert vector["news_heat"] == 0.75
+    assert vector["news_heat_z"] == 1.37
     assert vector["minutes_to_next_high_event"] == 45.0  # soonest HIGH, LOW ignored
     assert vector["fix_window"] is False
 
@@ -126,7 +126,7 @@ def test_assemble_partial_state_yields_nulls_without_crashing():
         "atr_h1", "atr_h4", "rsi_h4", "rsi_d1", "bb_position_h1", "regime_h4", "regime_d1",
         "session_high", "session_low", "real_yield", "real_yield_5d_delta", "curve_2s10s",
         "breakeven_10y", "dxy", "dxy_trend", "cot_mm_net", "cot_mm_net_pctile",
-        "comex_coverage", "news_heat", "minutes_to_next_high_event",
+        "comex_coverage", "news_heat_z", "minutes_to_next_high_event",
     ):
         assert vector[missing] is None, f"{missing} should be NULL when its sensor is absent"
 
@@ -143,13 +143,13 @@ def test_assemble_rejects_non_finite_and_bool_readings():
     # A NaN/inf reading is a MISSING reading, never a persisted number.
     poisoned = {
         "1h": {"price": float("nan"), "indicators": {"rsi14": float("inf"), "atr14": True}},
-        "news_heat": float("nan"),
+        "news_heat_z": float("nan"),
     }
     vector = sv.assemble(poisoned, None, _FUTURE)
     assert vector["price"] is None
     assert vector["rsi_h1"] is None
     assert vector["atr_h1"] is None
-    assert vector["news_heat"] is None
+    assert vector["news_heat_z"] is None
 
 
 # --------------------------------------------------------------------------
@@ -235,6 +235,29 @@ def test_persist_writes_nulls_for_absent_sensors():
         (datetime(2099, 6, 2, 9, 0, tzinfo=timezone.utc),),
     )
     assert rows == [(None, None, None, None)]  # NULL, never fabricated
+
+
+@requires_db
+def test_persist_writes_news_heat_z_and_never_the_old_news_heat():
+    # Task FIX2: news_heat_z replaces news_heat in the column list; the old
+    # column stays for history and new rows leave it NULL.
+    assert "news_heat_z" in sv._COLUMNS and "news_heat" not in sv._COLUMNS
+    state = {"news_heat_z": -1.25, "news_heat": 0.99}  # a stale old key is ignored
+    vector = sv.assemble(state, None, datetime(2099, 6, 3, 9, 30, tzinfo=timezone.utc))
+    with database.get_conn() as conn:
+        assert sv.persist(vector, conn) is True
+
+    rows = database.fetch(
+        "SELECT news_heat_z, news_heat FROM state_vectors WHERE ts = %s",
+        (datetime(2099, 6, 3, 9, 0, tzinfo=timezone.utc),),
+    )
+    assert [(float(z), old) for z, old in rows] == [(-1.25, None)]
+
+
+def test_prompt_renders_news_heat_z_as_na_when_absent():
+    prompt = build_prompt({"1h": {"price": 4100.0, "indicators": {}}})
+    assert "News heat z (0 = normal, +2 = unusually busy): n/a" in prompt
+    assert "News heat (0-1)" not in prompt
 
 
 # --------------------------------------------------------------------------
@@ -348,7 +371,7 @@ def test_prompt_renders_macro_section_with_values():
     assert "0.2500" in prompt   # real_yield_5d_delta / curve_2s10s
     assert "103.500" in prompt  # dxy
     assert "48.72" in prompt    # cot_mm_net_pctile
-    assert "0.7500" in prompt   # news_heat
+    assert "News heat z (0 = normal, +2 = unusually busy): 1.37" in prompt
 
 
 def test_prompt_macro_section_renders_na_when_sensors_absent():

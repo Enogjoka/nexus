@@ -221,6 +221,7 @@ def run_calendar_cycle(now_utc: datetime) -> dict:
         upcoming = []
 
     STATE.update_market_data("upcoming_events", upcoming)
+    STATE.update_market_data("calendar", _status(now_utc, events is not None))
     BUS.publish("calendar_update", upcoming)
     return {
         "fetched": len(events) if events else 0,
@@ -228,6 +229,23 @@ def run_calendar_cycle(now_utc: datetime) -> dict:
         "upcoming": upcoming,
         "fetched_at": now_utc.isoformat(),
     }
+
+
+def _status(now_utc: datetime, succeeded: bool) -> dict:
+    """
+    Task FIX2: this sensor's own record of its last SUCCESSFUL poll (the feed
+    was reached and parsed), read by the ops heartbeat. econ_events.fetched_at
+    cannot serve: the upsert never refreshes it, so it only moves when a new
+    event appears. A failed pass keeps the prior success time rather than
+    clearing it (the sensors/fred.py pattern).
+    """
+    prior = STATE.get_market_data("calendar")
+    last_success = (
+        now_utc.isoformat()
+        if succeeded
+        else (prior.get("last_success_at") if isinstance(prior, dict) else None)
+    )
+    return {"fetched_at": now_utc.isoformat(), "last_success_at": last_success}
 
 
 def run_calendar_agent() -> None:

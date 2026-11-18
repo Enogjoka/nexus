@@ -3,12 +3,14 @@ Acceptance tests for Task 9 (news half): sensors/news.py.
 
 NO network: requests.get is always monkeypatched (feedparser then runs on the
 mocked bytes, which is pure/offline). DB-backed tests use url-prefixed test
-rows (http://tst-news/...) with FAR-FUTURE fetched_at so net_news_heat's
-window can't pull in ambient real rows; the autouse fixture purges them
+rows (http://tst-news/...) with FAR-FUTURE fetched_at so news_heat_z's
+windows can't pull in ambient real rows; the autouse fixture purges them
 afterward.
 """
 import logging
-from datetime import datetime, timezone
+import math
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -32,12 +34,14 @@ def _cleanup():
 
 @pytest.fixture(autouse=True)
 def _reset_state():
-    saved = STATE.market_data.get("news_heat")
+    keys = ("news_heat", "news_heat_z", "news")  # Task FIX2: the two new keys too
+    saved = {key: STATE.market_data.get(key) for key in keys}
     yield
-    if saved is not None:
-        STATE.update_market_data("news_heat", saved)
-    else:
-        STATE.market_data.pop("news_heat", None)
+    for key, value in saved.items():
+        if value is not None:
+            STATE.update_market_data(key, value)
+        else:
+            STATE.market_data.pop(key, None)
 
 
 # --------------------------------------------------------------------------
@@ -172,52 +176,171 @@ def test_persist_article_hash_dedup():
 
 
 # --------------------------------------------------------------------------
-# net_news_heat math
+# news_heat_z (Task FIX2: replaces net_news_heat's tanh(count / 10))
+# --------------------------------------------------------------------------
+
+_W = timedelta(hours=6)
+_ANCHOR = _HEAT_NOW - _W  # the baseline ends where the current 6-hour window starts
+_Z_TWO_SIGMA = 2 * math.sqrt(27 / 28)  # (4 - 2) / stdev of fourteen 1s and fourteen 3s
+
+
+def _seed_articles(conn, times, tag):
+    with conn.cursor() as cur:
+        for i, ts in enumerate(times):
+            url = f"http://tst-news/{tag}-{i}"
+            cur.execute(
+                "INSERT INTO news_articles (url_hash, url, source, title, fetched_at) "
+                "VALUES (%s, %s, 'TestSrc', 'Gold', %s)",
+                (news.url_hash(url), url, ts),
+            )
+
+
+def _baseline_times(counts):
+    """counts[k] articles in whole bucket k (0 = newest), each bucket being
+    [anchor - (k+1)*6h, anchor - k*6h); the oldest article sits exactly on the
+    oldest edge, so the history starts there."""
+    return [
+        _ANCHOR - (k + 1) * _W + timedelta(minutes=10 * j)
+        for k, n in enumerate(counts)
+        for j in range(n)
+    ]
+
+
+def _now_times(n):
+    return [_HEAT_NOW - timedelta(hours=1) - timedelta(minutes=10 * j) for j in range(n)]
+
+
+_ONES_THEN_THREES = [1] * 14 + [3] * 14  # 28 buckets = 7 days: mean 2, stdev sqrt(28/27)
+
+
+@requires_db
+def test_news_heat_z_hand_computed():
+    with database.get_conn() as conn:
+        _seed_articles(conn, _baseline_times(_ONES_THEN_THREES), "base")
+        _seed_articles(conn, _now_times(4), "now")
+        z = news.news_heat_z(conn, _HEAT_NOW)
+    assert z == pytest.approx(_Z_TWO_SIGMA, abs=1e-4)  # 1.9640: about two sigma busy
+
+
+@requires_db
+def test_news_heat_z_counts_rows_inserted_after_the_cycle_clock():
+    # A cycle captures now_utc first; the rows it inserts get a DB NOW() a few
+    # seconds later and still belong to "the last 6 hours".
+    late = [_HEAT_NOW + timedelta(seconds=5)] * 2
+    with database.get_conn() as conn:
+        _seed_articles(conn, _baseline_times(_ONES_THEN_THREES), "base")
+        _seed_articles(conn, _now_times(2) + late, "now")
+        z = news.news_heat_z(conn, _HEAT_NOW)
+    assert z == pytest.approx(_Z_TWO_SIGMA, abs=1e-4)
+
+
+@requires_db
+def test_news_heat_z_for_a_past_moment_ignores_later_cycles_rows():
+    # Computed for a past moment (a replay or backfill), articles a LATER cycle
+    # fetched must not count as "the last 6 hours".
+    later_cycles = [_HEAT_NOW + timedelta(minutes=config.NEWS_POLL_MINUTES + m) for m in (1, 60, 600)]
+    with database.get_conn() as conn:
+        _seed_articles(conn, _baseline_times(_ONES_THEN_THREES), "base")
+        _seed_articles(conn, _now_times(4) + later_cycles, "now")
+        z = news.news_heat_z(conn, _HEAT_NOW)
+    assert z == pytest.approx(_Z_TWO_SIGMA, abs=1e-4)  # the 4, not 7
+
+
+@requires_db
+def test_news_heat_z_quiet_is_negative_and_busy_is_clipped():
+    with database.get_conn() as conn:
+        _seed_articles(conn, _baseline_times(_ONES_THEN_THREES), "base")
+        assert news.news_heat_z(conn, _HEAT_NOW) == pytest.approx(-_Z_TWO_SIGMA, abs=1e-4)  # 0 now
+        _seed_articles(conn, _now_times(10), "now")
+        assert news.news_heat_z(conn, _HEAT_NOW) == config.NEWS_HEAT_Z_CLIP  # 7.9 sigma -> 3.0
+
+
+@requires_db
+def test_news_heat_z_a_bucket_with_no_article_is_a_real_zero():
+    # Zeros between the first article and now are counted, not skipped: mean 1,
+    # stdev sqrt(28/27). Skipping them would leave a flat baseline of 2s (None).
+    with database.get_conn() as conn:
+        _seed_articles(conn, _baseline_times([0, 2] * 14), "base")
+        _seed_articles(conn, _now_times(3), "now")
+        z = news.news_heat_z(conn, _HEAT_NOW)
+    assert z == pytest.approx(_Z_TWO_SIGMA, abs=1e-4)
+
+
+@requires_db
+def test_news_heat_z_is_none_with_less_than_seven_days_of_history():
+    with database.get_conn() as conn:
+        _seed_articles(conn, _baseline_times([1, 3] * 10), "base")  # 20 buckets = 5.25 days
+        _seed_articles(conn, _now_times(4), "now")
+        assert news.news_heat_z(conn, _HEAT_NOW) is None
+
+
+@requires_db
+def test_news_heat_z_is_none_without_spread_or_without_rows():
+    with database.get_conn() as conn:
+        assert news.news_heat_z(conn, _HEAT_NOW) is None  # no rows in the 30-day span
+        _seed_articles(conn, _baseline_times([2] * 28), "base")
+        _seed_articles(conn, _now_times(4), "now")
+        assert news.news_heat_z(conn, _HEAT_NOW) is None  # every bucket identical
+
+
+# --------------------------------------------------------------------------
+# run_news_cycle: what it publishes, and its last-success record (Task FIX2)
 # --------------------------------------------------------------------------
 
 
-@requires_db
-def test_net_news_heat_tanh_math():
-    import math
-
-    with database.get_conn() as conn:
-        with conn.cursor() as cur:
-            for i in range(5):
-                url = f"http://tst-news/heat-{i}"
-                cur.execute(
-                    "INSERT INTO news_articles (url_hash, url, source, title, fetched_at) "
-                    "VALUES (%s, %s, 'TestSrc', 'Gold', %s)",
-                    (news.url_hash(url), url, _HEAT_NOW),
-                )
-        heat = news.net_news_heat(conn, _HEAT_NOW)
-
-    assert abs(heat - math.tanh(5 / 10.0)) < 1e-9  # 5 articles in-window -> tanh(0.5)
+@contextmanager
+def _no_db():
+    yield None
 
 
-@requires_db
-def test_net_news_heat_counts_same_cycle_rows():
-    # The real-cycle case the old `fetched_at <= now_utc` upper bound broke:
-    # now_utc is captured FIRST, then rows are inserted with DB NOW() (which
-    # lands strictly AFTER now_utc). With the lower-bound-only window they must
-    # still be counted -> heat > 0. (Exact count isn't asserted here because
-    # ambient recent rows may also fall in the live 6h window.)
-    now_utc = datetime.now(timezone.utc)
-    with database.get_conn() as conn:
-        with conn.cursor() as cur:
-            for i in range(3):
-                url = f"http://tst-news/cycle-{i}"
-                cur.execute(
-                    "INSERT INTO news_articles (url_hash, url, source, title) "
-                    "VALUES (%s, %s, 'TestSrc', 'Gold')",  # fetched_at -> DB NOW(), after now_utc
-                    (news.url_hash(url), url),
-                )
-        heat = news.net_news_heat(conn, now_utc)
-    assert heat > 0.0
+def _quiet_cycle(monkeypatch, entries, z=1.5, db=_no_db):
+    monkeypatch.setattr(news, "fetch_feed", lambda url: list(entries))
+    monkeypatch.setattr(news, "persist_article", lambda conn, source, entry: True)
+    monkeypatch.setattr(news, "news_heat_z", lambda conn, now_utc: z)
+    monkeypatch.setattr(news.database, "get_conn", db)
 
 
-@requires_db
-def test_net_news_heat_empty_window_is_zero():
-    with database.get_conn() as conn:
-        # far-future window with nothing at/after it -> tanh(0) == 0.0
-        heat = news.net_news_heat(conn, datetime(2099, 1, 1, 0, 0, tzinfo=timezone.utc))
-    assert heat == 0.0
+_ENTRY = SimpleNamespace(title="Gold rallies", summary="", link="http://tst-news/cycle")
+
+
+def test_cycle_publishes_news_heat_z_and_records_its_success(monkeypatch):
+    _quiet_cycle(monkeypatch, [_ENTRY])
+    now = datetime(2099, 6, 1, 12, 0, tzinfo=timezone.utc)
+    summary = news.run_news_cycle(now)
+
+    assert summary["news_heat_z"] == 1.5 and "news_heat" not in summary
+    assert STATE.get_market_data("news_heat_z") == 1.5
+    assert STATE.get_market_data("news") == {
+        "fetched_at": now.isoformat(), "last_success_at": now.isoformat(),
+    }
+
+
+def test_a_cycle_that_reaches_no_feed_keeps_the_prior_success_time(monkeypatch):
+    first = datetime(2099, 6, 1, 12, 0, tzinfo=timezone.utc)
+    later = first + timedelta(minutes=15)
+    _quiet_cycle(monkeypatch, [_ENTRY])
+    news.run_news_cycle(first)
+    _quiet_cycle(monkeypatch, [])  # every feed failed or was empty
+    news.run_news_cycle(later)
+    assert STATE.get_market_data("news") == {
+        "fetched_at": later.isoformat(), "last_success_at": first.isoformat(),
+    }
+
+
+def test_a_cycle_whose_database_write_fails_is_not_a_success(monkeypatch):
+    @contextmanager
+    def broken():
+        raise RuntimeError("db down")
+        yield  # pragma: no cover
+
+    _quiet_cycle(monkeypatch, [_ENTRY], db=broken)
+    now = datetime(2099, 6, 1, 12, 0, tzinfo=timezone.utc)
+    summary = news.run_news_cycle(now)
+    assert summary["news_heat_z"] is None
+    assert STATE.get_market_data("news")["last_success_at"] is None
+
+
+def test_the_dead_feeds_are_gone_from_the_feed_list():
+    urls = " ".join(config.NEWS_FEEDS.values())
+    assert "mining.com" not in urls and "bls.gov" not in urls
+    assert set(config.NEWS_FEEDS) == {"GoogleNews_Gold", "Fed", "MarketWatch"}

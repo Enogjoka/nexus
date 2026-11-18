@@ -39,7 +39,7 @@ def make_sv_row(**overrides):
         "real_yield": 1.0, "real_yield_5d_delta": 0.0, "curve_2s10s": 0.5,
         "breakeven_10y": 2.5, "dxy": 105.0,
         "cot_mm_net_pctile": 50.0, "comex_coverage": 25.0,
-        "news_heat": 0.5, "minutes_to_next_high_event": 60.0, "fix_window": False,
+        "news_heat_z": 0.0, "minutes_to_next_high_event": 60.0, "fix_window": False,
         "regime_h4": "TREND_UP", "session": "LONDON",
     }
     row.update(overrides)
@@ -62,8 +62,8 @@ def extreme_row(end: str):
 def _insert_sv(conn, ts, embedding=None):
     with conn.cursor() as cur:
         cur.execute(
-            "INSERT INTO state_vectors (ts, rsi_h1, real_yield, news_heat, regime_h4, session) "
-            "VALUES (%s, 50, 1.0, 0.5, 'TREND_UP', 'LONDON') RETURNING id",
+            "INSERT INTO state_vectors (ts, rsi_h1, real_yield, news_heat_z, regime_h4, session) "
+            "VALUES (%s, 50, 1.0, 0.0, 'TREND_UP', 'LONDON') RETURNING id",
             (ts,),
         )
         sv_id = cur.fetchone()[0]
@@ -102,11 +102,11 @@ def test_vectorize_is_deterministic_and_matches_dim_order():
 
 
 def test_vectorize_normalizes_against_fixed_ranges():
-    vector = rag.vectorize(make_sv_row(rsi_h1=100.0, news_heat=0.0, dxy=105.0))
+    vector = rag.vectorize(make_sv_row(rsi_h1=100.0, news_heat_z=-3.0, dxy=105.0))
     index = {name: i for i, name in enumerate(rag.RAG_DIM_ORDER)}
 
     assert vector[index["rsi_h1"]] == 1.0        # top of 0-100
-    assert vector[index["news_heat"]] == 0.0     # bottom of 0-1
+    assert vector[index["news_heat_z"]] == 0.0   # bottom of -3..+3
     assert vector[index["dxy"]] == 0.5           # 105 is the midpoint of 90-120
 
 
@@ -386,3 +386,52 @@ def test_backfill_is_idempotent():
     # ...and the second pass is a no-op: nothing left un-embedded or unlinked.
     assert second["embedded"] == 0
     assert second["linked"] == 0
+
+
+# --------------------------------------------------------------------------
+# Task FIX2: Decimal is a reading, not a gap (plan F-35); news_heat_z dim
+# --------------------------------------------------------------------------
+
+
+def test_vectorize_reads_decimal_exactly_like_float():
+    from decimal import Decimal
+
+    as_float = make_sv_row()
+    as_decimal = {k: (Decimal(str(v)) if isinstance(v, float) else v) for k, v in as_float.items()}
+    vector = rag.vectorize(as_decimal)
+    index = {name: i for i, name in enumerate(rag.RAG_DIM_ORDER)}
+
+    assert vector == rag.vectorize(as_float)
+    for field in config.RAG_DIM_RANGES:
+        assert vector[index[f"{field}__present"]] == 1.0, field  # nothing reads as absent
+
+
+def test_rag_num_rejects_decimal_garbage():
+    from decimal import Decimal
+
+    assert rag._num(Decimal("1.25")) == 1.25
+    for garbage in (Decimal("NaN"), Decimal("sNaN"), Decimal("-Infinity")):
+        assert rag._num(garbage) is None
+
+
+def test_news_heat_z_takes_the_news_slot_in_the_embedding():
+    assert "news_heat_z" in config.RAG_DIM_RANGES
+    assert "news_heat" not in config.RAG_DIM_RANGES  # no longer read
+    assert config.RAG_DIM_RANGES["news_heat_z"] == (-3.0, 3.0)
+    assert rag.embedding_columns() == list(config.RAG_DIM_RANGES) + list(config.RAG_CATEGORICAL_VALUES)
+
+
+@requires_db
+def test_embed_and_store_reads_postgres_numerics_as_present():
+    with database.get_conn() as conn:
+        sv_id = _insert_sv(conn, _FUTURE + timedelta(days=3))
+        vector = rag.embed_and_store(conn, sv_id)
+    index = {name: i for i, name in enumerate(rag.RAG_DIM_ORDER)}
+
+    # rsi_h1, real_yield and news_heat_z come back from Postgres as Decimal.
+    assert vector[index["rsi_h1__present"]] == 1.0
+    assert vector[index["rsi_h1"]] == 0.5                  # 50 on 0-100
+    assert vector[index["real_yield__present"]] == 1.0
+    assert vector[index["real_yield"]] == pytest.approx(0.5)  # 1.0 on -2..4
+    assert vector[index["news_heat_z__present"]] == 1.0
+    assert vector[index["news_heat_z"]] == 0.5             # 0 on -3..+3

@@ -6,6 +6,7 @@ synthetic data outside tests is forbidden). DB-backed tests use FAR-FUTURE
 (year 2099) timestamps and purge them afterward.
 """
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import numpy as np
 import pytest
@@ -43,12 +44,12 @@ def _isolate_state():
 
 # One planted cluster per HMM state, so every fitted state corresponds to a
 # real cluster rather than an arbitrary split of one. Centroids follow
-# config.REGIME_FEATURES: [real_yield_5d_delta, dxy_change, curve_2s10s, news_heat]
+# config.REGIME_FEATURES: [real_yield_5d_delta, dxy_change, curve_2s10s]
+# (Task FIX2: macro drivers only, three states, no STRESS).
 _CLUSTERS = {
-    "YIELDS_FALLING": (-0.30, -0.10, 0.60, 0.10),  # yields falling, quiet
-    "NEUTRAL": (0.00, 0.00, 0.40, 0.15),           # flat, quiet
-    "YIELDS_RISING": (0.30, 0.15, 0.20, 0.20),     # yields rising, quiet
-    "STRESS": (0.10, 0.25, -0.20, 0.95),           # mid yields, LOUD tape
+    "YIELDS_FALLING": (-0.30, -0.10, 0.60),
+    "NEUTRAL": (0.00, 0.00, 0.40),
+    "YIELDS_RISING": (0.30, 0.15, 0.20),
 }
 
 
@@ -77,14 +78,13 @@ def _seed_rows(conn, count, start=_FUTURE, complete=True):
     with conn.cursor() as cur:
         for i in range(count):
             cur.execute(
-                "INSERT INTO state_vectors (ts, real_yield_5d_delta, dxy, curve_2s10s, news_heat) "
-                "VALUES (%s, %s, %s, %s, %s)",
+                "INSERT INTO state_vectors (ts, real_yield_5d_delta, dxy, curve_2s10s) "
+                "VALUES (%s, %s, %s, %s)",
                 (
                     start + timedelta(hours=i),
                     0.1 if complete else None,
                     100.0 + i * 0.01,
                     0.5,
-                    0.2,
                 ),
             )
 
@@ -142,27 +142,95 @@ def test_rows_missing_features_do_not_count_toward_the_minimum(caplog):
 
 def test_build_feature_matrix_computes_dxy_change_and_drops_the_first_row():
     rows = [
-        (_FUTURE, 0.1, 100.0, 0.5, 0.2),
-        (_FUTURE + timedelta(hours=1), 0.2, 100.5, 0.6, 0.3),
-        (_FUTURE + timedelta(hours=2), 0.3, 100.2, 0.7, 0.4),
+        (_FUTURE, 0.1, 100.0, 0.5),
+        (_FUTURE + timedelta(hours=1), 0.2, 100.5, 0.6),
+        (_FUTURE + timedelta(hours=2), 0.3, 100.2, 0.7),
     ]
     matrix = regime.build_feature_matrix(rows)
 
     # First row has no predecessor -> dropped rather than given a fabricated 0.
-    assert matrix.shape == (2, 4)
+    assert matrix.shape == (2, 3)
     assert abs(matrix[0][1] - 0.5) < 1e-9    # 100.5 - 100.0
     assert abs(matrix[1][1] - (-0.3)) < 1e-9  # 100.2 - 100.5
 
 
 def test_build_feature_matrix_drops_incomplete_rows():
     rows = [
-        (_FUTURE, 0.1, 100.0, 0.5, 0.2),
-        (_FUTURE + timedelta(hours=1), None, 100.5, 0.6, 0.3),   # missing yield delta
-        (_FUTURE + timedelta(hours=2), 0.3, 100.2, None, 0.4),   # missing curve
-        (_FUTURE + timedelta(hours=3), 0.4, 100.4, 0.7, 0.5),    # complete
+        (_FUTURE, 0.1, 100.0, 0.5),
+        (_FUTURE + timedelta(hours=1), None, 100.5, 0.6),   # missing yield delta
+        (_FUTURE + timedelta(hours=2), 0.3, 100.2, None),   # missing curve
+        (_FUTURE + timedelta(hours=3), 0.4, 100.4, 0.7),    # complete
     ]
     matrix = regime.build_feature_matrix(rows)
-    assert matrix.shape == (1, 4)  # only the last row survives
+    assert matrix.shape == (1, 3)  # only the last row survives
+
+
+# --------------------------------------------------------------------------
+# Task FIX2: Decimal is a reading, not a gap (plan F-35)
+# --------------------------------------------------------------------------
+
+
+def test_num_accepts_decimal_and_still_rejects_garbage():
+    assert regime._num(Decimal("0.2500")) == 0.25
+    assert regime._num(Decimal("-1.5")) == -1.5
+    for garbage in (Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity"), True, "0.25", None):
+        assert regime._num(garbage) is None, garbage
+
+
+def test_build_feature_matrix_from_1424_decimal_rows_is_not_empty():
+    # The shape psycopg2 hands back: NUMERIC columns as Decimal. 1,424 is the
+    # 13 Nov production count that built a (0,) matrix before the fix.
+    rows = [
+        (_FUTURE + timedelta(hours=i), Decimal(f"{0.01 * (i % 7):.4f}"),
+         Decimal(f"{100 + 0.01 * i:.3f}"), Decimal("0.4500"))
+        for i in range(1424)
+    ]
+    as_floats = [(ts, float(a), float(b), float(c)) for ts, a, b, c in rows]
+
+    matrix = regime.build_feature_matrix(rows)
+    assert matrix.shape == (1423, 3)  # every row but the first (no dxy predecessor)
+    assert np.array_equal(matrix, regime.build_feature_matrix(as_floats))
+
+
+@requires_db
+def test_decimal_rows_round_trip_through_postgres():
+    with database.get_conn() as conn:
+        _seed_rows(conn, 5)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT ts, real_yield_5d_delta, dxy, curve_2s10s FROM state_vectors "
+                "WHERE ts >= %s ORDER BY ts",
+                (_FUTURE,),
+            )
+            rows = cur.fetchall()
+
+    assert {type(v) for row in rows for v in row[1:]} == {Decimal}  # what Postgres returns
+    matrix = regime.build_feature_matrix(rows)
+    assert matrix.shape == (4, 3)
+    assert matrix[0].tolist() == pytest.approx([0.1, 0.01, 0.5])
+
+
+@requires_db
+def test_the_hmm_trains_on_at_least_168_complete_nexus_dev_rows():
+    rng = np.random.default_rng(11)
+    centroids = list(_CLUSTERS.values())
+    with database.get_conn() as conn:
+        with conn.cursor() as cur:
+            dxy = 100.0
+            for i in range(config.REGIME_MIN_ROWS + 42):
+                delta, change, curve = centroids[(i // 30) % len(centroids)]
+                dxy += change + rng.normal(0, 0.01)
+                cur.execute(
+                    "INSERT INTO state_vectors (ts, real_yield_5d_delta, dxy, curve_2s10s) "
+                    "VALUES (%s, %s, %s, %s)",
+                    (_FUTURE + timedelta(hours=i), delta + rng.normal(0, 0.01), dxy,
+                     curve + rng.normal(0, 0.01)),
+                )
+        model = regime.fit(conn)
+
+    assert model is not None
+    assert model.n_rows >= config.REGIME_MIN_ROWS
+    assert sorted(model.labels.values()) == sorted(config.REGIME_LABELS)
 
 
 # --------------------------------------------------------------------------
@@ -170,24 +238,20 @@ def test_build_feature_matrix_drops_incomplete_rows():
 # --------------------------------------------------------------------------
 
 
-def test_label_states_assigns_stress_to_loudest_news_then_ranks_by_yield():
+def test_label_states_ranks_every_state_by_yield_change():
     hmm = _fit_on(_planted_matrix())
     labels = regime.label_states(hmm)
 
-    assert set(labels.values()) <= set(config.REGIME_LABELS)
-    assert len(labels) == config.REGIME_N_STATES
-
+    assert len(labels) == config.REGIME_N_STATES == 3
     means = np.asarray(hmm.means_)
-    heat_index = config.REGIME_FEATURES.index("news_heat")
     yield_index = config.REGIME_FEATURES.index("real_yield_5d_delta")
+    by_yield = sorted(labels, key=lambda s: means[s, yield_index])
+    assert [labels[s] for s in by_yield] == ["YIELDS_FALLING", "NEUTRAL", "YIELDS_RISING"]
 
-    # STRESS is the loudest state, whatever its yield rank.
-    stress_state = int(np.argmax(means[:, heat_index]))
-    assert labels[stress_state] == "STRESS"
 
-    # The rest are ordered by mean yield delta, ascending.
-    others = sorted((s for s in labels if s != stress_state), key=lambda s: means[s, yield_index])
-    assert [labels[s] for s in others] == ["YIELDS_FALLING", "NEUTRAL", "YIELDS_RISING"]
+def test_regime_features_are_macro_drivers_only():
+    assert config.REGIME_FEATURES == ["real_yield_5d_delta", "dxy_change", "curve_2s10s"]
+    assert "STRESS" not in config.REGIME_LABELS
 
 
 def test_label_assignment_is_stable_across_identical_refits():
@@ -204,13 +268,13 @@ def test_current_regime_writes_state_key():
     hmm = _fit_on(_planted_matrix())
     model = regime.RegimeModel(hmm, regime.label_states(hmm), datetime.now(timezone.utc), 200)
 
-    # Feed the STRESS cluster's own centroid back in.
-    centroid = dict(zip(config.REGIME_FEATURES, _CLUSTERS["STRESS"]))
+    # Feed the YIELDS_RISING cluster's own centroid back in.
+    centroid = dict(zip(config.REGIME_FEATURES, _CLUSTERS["YIELDS_RISING"]))
     label = regime.current_regime(model, centroid)
 
     assert label in config.REGIME_LABELS
     assert STATE.get_market_data("macro_regime") == label
-    assert label == "STRESS"  # the loudest cluster classifies as STRESS
+    assert label == "YIELDS_RISING"  # the rising-yields cluster classifies as such
 
 
 def test_current_regime_classifies_each_planted_cluster_to_its_own_label():
@@ -244,10 +308,10 @@ def test_current_regime_with_no_model_is_none():
 
 
 def test_regime_to_validator_mapping_is_config_driven():
-    # Only STRESS reaches the validator, and only as its own vocabulary word.
-    assert regime.to_validator_value("STRESS") == "RISK_OFF"
+    # Task FIX2: no label reaches the validator; RULE 5 skips under every one.
     for label in ("YIELDS_FALLING", "NEUTRAL", "YIELDS_RISING"):
         assert regime.to_validator_value(label) is None  # RULE 5 skips
+    assert regime.to_validator_value("STRESS") is None  # no longer a label at all
     assert regime.to_validator_value(None) is None
 
 

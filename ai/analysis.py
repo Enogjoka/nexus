@@ -149,7 +149,7 @@ def build_prompt(state: dict) -> str:
         f"DXY: {_fmt(dxy.get('close'), 3)} trend={dxy.get('trend', 'n/a')}",
         f"COT managed-money net percentile (3y): {_fmt(positioning.get('cot_mm_net_pctile'))}",
         f"COMEX registered coverage: {_fmt(positioning.get('comex_coverage'), 4)}",
-        f"News heat (0-1): {_fmt(state.get('news_heat'), 4)}",
+        f"News heat z (0 = normal, +2 = unusually busy): {_fmt(state.get('news_heat_z'), 2)}",
         "",
         "## REGIME",
         f"H1={h1.get('regime', 'n/a')}  H4={h4.get('regime', 'n/a')}  D1={d1.get('regime', 'n/a')}",
@@ -430,10 +430,25 @@ def extract_signal(raw: str) -> Tuple[Optional[SignalAnchors], dict]:
 # ==========================================================================
 
 
+def _validator_macro_regime(label: Any) -> Optional[str]:
+    """
+    Task FIX2: the regime brain publishes its OWN label (YIELDS_FALLING /
+    NEUTRAL / YIELDS_RISING) to STATE["macro_regime"], and the doctrine reads
+    that label. The validator speaks a different vocabulary ("RISK_OFF"), so
+    the label is translated here through config.REGIME_TO_VALIDATOR, the one
+    bridge between the two. A label the bridge does not know maps to None: RULE
+    5 skips rather than guess.
+    """
+    if not isinstance(label, str):
+        return None
+    return config.REGIME_TO_VALIDATOR.get(label)
+
+
 def _build_validator_ctx(state: dict, utc_now: datetime) -> dict:
     """rsi h1/h4 + regime h4/d1 + the clock + upcoming_events (wired in Task 9
-    from the calendar sensor; the validator SKIPs it when absent). macro_regime
-    remains absent until the fusion task wires it in."""
+    from the calendar sensor; the validator SKIPs it when absent) + macro_regime
+    translated from the regime brain's label via config.REGIME_TO_VALIDATOR
+    (Task FIX2)."""
     def _ind(tf: str, key: str):
         d = state.get(tf)
         if isinstance(d, dict) and isinstance(d.get("indicators"), dict):
@@ -449,7 +464,7 @@ def _build_validator_ctx(state: dict, utc_now: datetime) -> dict:
         "rsi": {"h1": _ind("1h", "rsi14"), "h4": _ind("4h", "rsi14")},
         "regime": {"h4": _regime("4h"), "d1": _regime("1d")},
         "upcoming_events": state.get("upcoming_events"),
-        "macro_regime": state.get("macro_regime"),
+        "macro_regime": _validator_macro_regime(state.get("macro_regime")),
         # Same label the signals row is written under (config.YF_SYMBOL), so one
         # cycle's validator_log rows and its signal share a symbol and can be
         # joined — never the validator's internal "XAUUSD" default.

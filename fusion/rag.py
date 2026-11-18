@@ -33,6 +33,7 @@ import json
 import logging
 import math
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -74,10 +75,29 @@ RAG_DIM_COUNT: int = len(RAG_DIM_ORDER)
 
 
 def _num(value) -> Optional[float]:
-    """A real finite float, or None. Bools/strings/NaN/inf are 'missing'."""
+    """
+    A real finite float, or None. Bools/strings/NaN/inf are 'missing'.
+
+    Decimal is a real reading: psycopg2 returns every NUMERIC state_vectors
+    column as decimal.Decimal, and until Task FIX2 (plan F-35) each one was
+    discarded here, so every embedding had all its numeric dims "absent".
+    """
+    if isinstance(value, Decimal):
+        try:
+            value = float(value)
+        except (ValueError, OverflowError):  # a signalling NaN refuses float()
+            return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value) if math.isfinite(value) else None
+
+
+def embedding_columns() -> List[str]:
+    """The state_vectors columns an embedding is built from, in vectorize()'s
+    order. One definition, shared by embed_and_store and
+    ops/maintenance/reembed.py, so a re-embed reads exactly what a live embed
+    reads."""
+    return list(config.RAG_DIM_RANGES) + list(config.RAG_CATEGORICAL_VALUES)
 
 
 def vectorize(sv_row: Dict[str, Any]) -> List[float]:
@@ -126,7 +146,7 @@ def embed_and_store(conn, sv_id: int) -> Optional[List[float]]:
     Vectorize one state_vectors row and write its embedding JSONB. Returns the
     vector, or None if the row does not exist.
     """
-    columns = list(config.RAG_DIM_RANGES) + list(config.RAG_CATEGORICAL_VALUES)
+    columns = embedding_columns()
     with conn.cursor() as cur:
         cur.execute(
             f"SELECT {', '.join(columns)} FROM state_vectors WHERE id = %s", (sv_id,)

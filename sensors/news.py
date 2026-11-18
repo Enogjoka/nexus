@@ -1,13 +1,14 @@
 """
 NEXUS news sensor — the smallest honest version of the news pipeline: pull a
 handful of RSS feeds, keep only articles that pass a cheap keyword prefilter,
-persist them, and expose a crude "news heat" scalar.
+persist them, and expose news_heat_z: how unusual the last 6 hours were
+against the trailing 30 days, in standard deviations (Task FIX2; it replaces
+the old tanh(count/10) "news heat", which sat at ~1.0 permanently).
 
 DEFERRED (documented, not silently skipped):
   * Stage-2 AI relevance/direction scoring belongs to the fusion task -- no
     Gemini/AI wiring here; the news_articles.relevance/direction columns stay
-    NULL. `net_news_heat` is a crude count-based proxy that the scored
-    version replaces later.
+    NULL. news_heat_z is count-based; a scored version can replace it later.
   * rapidfuzz near-duplicate title dedup is deferred; this task dedups on the
     url_hash primary-dedup key only (ON CONFLICT DO NOTHING). A one-time TODO
     is logged so the gap is visible, not hidden.
@@ -22,7 +23,7 @@ one dead feed never kills the cycle or the loop.
 import argparse
 import hashlib
 import logging
-import math
+import statistics
 import time
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
@@ -153,30 +154,73 @@ def persist_article(conn, source: str, entry) -> bool:
 
 
 # ==========================================================================
-# crude news heat (replaced by the scored version in fusion)
+# news heat z (Task FIX2: replaces tanh(count / 10), which sat at ~1.0)
 # ==========================================================================
 
 
-def net_news_heat(conn, now_utc: datetime) -> float:
+def news_heat_z(conn, now_utc: datetime) -> Optional[float]:
     """
-    tanh(count / 10) where count is the number of prefilter-passing articles
-    fetched in the last config.NEWS_HEAT_LOOKBACK_HOURS (only passing articles
-    are ever persisted, so a straight row count in the window IS that count).
-    Crude by design; the scored version replaces it in fusion.
+    How unusual the last config.NEWS_HEAT_LOOKBACK_HOURS were, in standard
+    deviations: 0 = a normal 6 hours, +2 = unusually busy, -2 = unusually quiet.
+    Clipped to +/- config.NEWS_HEAT_Z_CLIP.
 
-    Lower bound only (no `fetched_at <= now_utc`): a cycle captures now_utc at
-    its start but the rows it inserts get a DB NOW() a few seconds LATER, so an
-    upper bound of now_utc would wrongly exclude the very articles this cycle
-    just fetched. "Last 6h" needs only the floor.
+    current  = prefilter-passing articles fetched in the last 6 h (only passing
+               articles are ever persisted, so a row count IS that count). The
+               rows a cycle inserts get a DB NOW() seconds to a minute AFTER the
+               now_utc it captured and belong in "the last 6 h", so the upper
+               bound is now_utc + one poll interval (config.NEWS_POLL_MINUTES):
+               it keeps them, and it keeps a later cycle's rows out when the
+               value is computed for a past moment (a replay or a backfill).
+    baseline = the counts of the whole, non-overlapping 6-hour buckets that end
+               where the current window starts and reach back
+               config.NEWS_HEAT_Z_BASELINE_DAYS, but no further than the first
+               article inside that span (a new install, or a sensor back from a
+               long outage, must not read the empty time before it as "quiet").
+               A bucket with no article after that point is a real 0.
+
+    None, never a guess, when: the history inside the baseline span is shorter
+    than config.NEWS_HEAT_Z_MIN_HISTORY_DAYS, fewer than 2 buckets exist, or
+    every bucket is identical (no spread to measure against).
     """
-    window_start = now_utc - timedelta(hours=config.NEWS_HEAT_LOOKBACK_HOURS)
+    window = timedelta(hours=config.NEWS_HEAT_LOOKBACK_HOURS)
+    floor = now_utc - timedelta(days=config.NEWS_HEAT_Z_BASELINE_DAYS)
+    anchor = now_utc - window  # the baseline ends where the current window starts
+
     with conn.cursor() as cur:
+        cur.execute("SELECT min(fetched_at) FROM news_articles WHERE fetched_at >= %s", (floor,))
+        first = cur.fetchone()[0]
+        if first is None or now_utc - first < timedelta(days=config.NEWS_HEAT_Z_MIN_HISTORY_DAYS):
+            return None
+
+        n_buckets = int((anchor - max(floor, first)) / window)
+        if n_buckets < 2:
+            return None
+        start = anchor - n_buckets * window  # whole buckets only
+
+        horizon = now_utc + timedelta(minutes=config.NEWS_POLL_MINUTES)
         cur.execute(
-            "SELECT count(*) FROM news_articles WHERE fetched_at >= %s",
-            (window_start,),
+            "SELECT count(*) FROM news_articles WHERE fetched_at >= %s AND fetched_at < %s",
+            (anchor, horizon),
         )
-        count = cur.fetchone()[0]
-    return math.tanh(count / 10.0)
+        current = int(cur.fetchone()[0])
+
+        # Bucket k (0 = newest) holds anchor - (k+1)*window <= fetched_at < anchor - k*window:
+        # every row in [start, anchor) lands in exactly one bucket, edges included once.
+        cur.execute(
+            "SELECT ceil(extract(epoch FROM (%s - fetched_at)) / %s)::int - 1 AS k, count(*) "
+            "FROM news_articles WHERE fetched_at >= %s AND fetched_at < %s GROUP BY 1",
+            (anchor, window.total_seconds(), start, anchor),
+        )
+        by_bucket = {int(k): int(n) for k, n in cur.fetchall()}
+
+    counts = [by_bucket.get(k, 0) for k in range(n_buckets)]
+    mean = statistics.fmean(counts)
+    spread = statistics.stdev(counts)
+    if spread == 0:
+        return None
+    z = (current - mean) / spread
+    clip = config.NEWS_HEAT_Z_CLIP
+    return round(max(-clip, min(clip, z)), 4)
 
 
 # ==========================================================================
@@ -196,32 +240,56 @@ def run_news_cycle(now_utc: datetime) -> dict:
         _dedup_todo_logged = True
 
     to_persist = []  # (source, entry) for articles that passed the prefilter
+    reached_a_feed = False
     for source, url in config.NEWS_FEEDS.items():
-        for entry in fetch_feed(url):
+        entries = fetch_feed(url)
+        if entries:
+            reached_a_feed = True
+        for entry in entries:
             text = f"{getattr(entry, 'title', '') or ''} {getattr(entry, 'summary', '') or ''}"
             if passes_prefilter(text):
                 to_persist.append((source, entry))
 
     inserted = 0
+    stored = False
     try:
         with database.get_conn() as conn:
             for source, entry in to_persist:
                 if persist_article(conn, source, entry):
                     inserted += 1
-            heat = net_news_heat(conn, now_utc)
+            heat_z = news_heat_z(conn, now_utc)
+        stored = True
     except Exception:
         logger.exception("run_news_cycle: DB error while persisting/deriving")
-        heat = None
+        heat_z = None
 
     summary = {
         "passed_prefilter": len(to_persist),
         "inserted": inserted,
-        "news_heat": heat,
+        "news_heat_z": heat_z,
         "fetched_at": now_utc.isoformat(),
     }
-    STATE.update_market_data("news_heat", heat)
+    STATE.update_market_data("news_heat_z", heat_z)
+    STATE.update_market_data("news", _status(now_utc, reached_a_feed and stored))
     BUS.publish("news_update", summary)
     return summary
+
+
+def _status(now_utc: datetime, succeeded: bool) -> dict:
+    """
+    Task FIX2: this sensor's own record of its last SUCCESSFUL poll, read by the
+    ops heartbeat. Success = at least one feed returned entries AND they were
+    stored. A failed pass keeps the prior success time rather than clearing it:
+    freshness is judged on success, not on the loop still turning (the
+    sensors/fred.py pattern).
+    """
+    prior = STATE.get_market_data("news")
+    last_success = (
+        now_utc.isoformat()
+        if succeeded
+        else (prior.get("last_success_at") if isinstance(prior, dict) else None)
+    )
+    return {"fetched_at": now_utc.isoformat(), "last_success_at": last_success}
 
 
 def run_news_agent() -> None:

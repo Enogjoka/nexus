@@ -14,7 +14,7 @@ writing its slice there):
     "dxy"               gold_agent   dxy close + 5-bar trend
     "macro"             fred         real yield, breakevens, 2s10s
     "positioning"       positioning  COT managed-money net, comex coverage
-    "news_heat"         news         crude news-heat scalar
+    "news_heat_z"       news         6-hour article count as a z-score vs 30 days
     "upcoming_events"   calendar     -> minutes_to_next_high_event
 
 A sensor that is down, absent, or reporting a non-finite number yields NULL
@@ -57,8 +57,9 @@ _COLUMNS = (
     "real_yield", "real_yield_5d_delta", "curve_2s10s", "breakeven_10y", "dxy", "dxy_trend",
     # L2 positioning
     "cot_mm_net", "cot_mm_net_pctile", "comex_coverage",
-    # L4 news / L5 time
-    "news_heat", "minutes_to_next_high_event", "fix_window",
+    # L4 news / L5 time. Task FIX2: news_heat_z replaces news_heat, whose column
+    # stays in the table for history but is no longer written (migration 019).
+    "news_heat_z", "minutes_to_next_high_event", "fix_window",
 )
 
 
@@ -180,7 +181,7 @@ def assemble(state: dict, conn, now_utc: datetime) -> Dict[str, Any]:
         "cot_mm_net_pctile": _num(positioning.get("cot_mm_net_pctile")),
         "comex_coverage": _num(positioning.get("comex_coverage")),
         # ---- L4 news / L5 time
-        "news_heat": _num(state.get("news_heat")),
+        "news_heat_z": _num(state.get("news_heat_z")),
         "minutes_to_next_high_event": minutes_to_next_high_event(state.get("upcoming_events")),
         "fix_window": in_fix_window(now_utc),
     }

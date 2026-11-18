@@ -7,22 +7,26 @@ we in — falling real yields, rising real yields, or genuine stress? Those are
 persistent, slow-moving states with sticky transitions, which is exactly the
 shape an HMM is for.
 
-Features (config.REGIME_FEATURES), all read from state_vectors history:
+Features (config.REGIME_FEATURES), all read from state_vectors history, macro
+drivers only (Task FIX2: news is not macro, and the old news_heat was
+saturated noise):
     real_yield_5d_delta   the direction real yields are moving
     dxy_change            change in DXY between consecutive rows
     curve_2s10s           the 2s10s slope
-    news_heat             how loud the tape is
+
+Postgres returns these NUMERIC columns as decimal.Decimal. They are real
+readings and are converted to float (Task FIX2, plan F-35): until then every
+one was discarded as "missing", the model never saw a complete row, and the
+desk ran with macro_regime "unknown".
 
 Refusal to train is a feature: with fewer than config.REGIME_MIN_ROWS complete
 rows (one week of hourly history) the model would be fitting noise and naming
 it a regime, so it declines, logs once, and leaves macro_regime None.
 
-Label assignment (deterministic, so labels stay stable across retrains):
-  1. STRESS  = the state with the highest mean news_heat, regardless of where
-     its yield mean ranks. Stress is defined by the tape being loud, not by
-     the direction of yields.
-  2. The remaining states are sorted ASCENDING by mean real_yield_5d_delta and
-     take the remaining labels in order: YIELDS_FALLING, NEUTRAL, YIELDS_RISING.
+Label assignment (deterministic, so labels stay stable across retrains): the
+config.REGIME_N_STATES states are sorted ASCENDING by mean real_yield_5d_delta
+and take config.REGIME_LABELS in order: YIELDS_FALLING, NEUTRAL, YIELDS_RISING.
+There is no STRESS state (Task FIX2); one returns only with a real stress input.
 
 The validator's vocabulary is NOT this module's vocabulary. risk/validator.py
 RULE 5 reacts to "RISK_OFF" and is UNTOUCHABLE; renaming its values is
@@ -35,6 +39,7 @@ import logging
 import math
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -55,7 +60,6 @@ from core.state import BUS, STATE
 logger = logging.getLogger(__name__)
 
 _RANDOM_STATE = 42  # fixed so a given history always trains to the same model
-_STRESS_LABEL = "STRESS"
 
 # "log once per run" bookkeeping for the refuse-to-train path.
 _refused_logged = False
@@ -77,6 +81,13 @@ class RegimeModel:
 
 
 def _num(value) -> Optional[float]:
+    """A real finite float, or None. Decimal (how psycopg2 returns NUMERIC) is a
+    real reading and is converted; bools, strings, NaN and inf are missing."""
+    if isinstance(value, Decimal):
+        try:
+            value = float(value)
+        except (ValueError, OverflowError):  # a signalling NaN refuses float()
+            return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value) if math.isfinite(value) else None
@@ -84,8 +95,8 @@ def _num(value) -> Optional[float]:
 
 def build_feature_matrix(rows: List[tuple]) -> np.ndarray:
     """
-    Turn ordered (ts, real_yield_5d_delta, dxy, curve_2s10s, news_heat) rows
-    into the HMM's feature matrix.
+    Turn ordered (ts, real_yield_5d_delta, dxy, curve_2s10s) rows into the
+    HMM's feature matrix, columns in config.REGIME_FEATURES order.
 
     dxy_change is the difference between consecutive rows' dxy — at the
     table's hourly cadence that is an hourly change, computed exactly as
@@ -98,19 +109,18 @@ def build_feature_matrix(rows: List[tuple]) -> np.ndarray:
     matrix: List[List[float]] = []
     previous_dxy: Optional[float] = None
 
-    for _ts, real_yield_5d_delta, dxy, curve_2s10s, news_heat in rows:
+    for _ts, real_yield_5d_delta, dxy, curve_2s10s in rows:
         dxy_value = _num(dxy)
         delta = _num(real_yield_5d_delta)
         curve = _num(curve_2s10s)
-        heat = _num(news_heat)
 
         dxy_change = None if (dxy_value is None or previous_dxy is None) else dxy_value - previous_dxy
         if dxy_value is not None:
             previous_dxy = dxy_value
 
-        if None in (delta, dxy_change, curve, heat):
+        if None in (delta, dxy_change, curve):
             continue
-        matrix.append([delta, dxy_change, curve, heat])
+        matrix.append([delta, dxy_change, curve])
 
     return np.asarray(matrix, dtype=float)
 
@@ -120,7 +130,7 @@ def load_history(conn) -> np.ndarray:
     feature matrix."""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT ts, real_yield_5d_delta, dxy, curve_2s10s, news_heat "
+            "SELECT ts, real_yield_5d_delta, dxy, curve_2s10s "
             "FROM state_vectors ORDER BY ts"
         )
         rows = cur.fetchall()
@@ -130,23 +140,14 @@ def load_history(conn) -> np.ndarray:
 def label_states(hmm) -> Dict[int, str]:
     """
     Assign stable labels to fitted states per the rule in the module docstring:
-    STRESS goes to the loudest-news state; the rest are ranked by mean
-    real_yield_5d_delta ascending.
+    every state is ranked by mean real_yield_5d_delta ascending and takes
+    config.REGIME_LABELS in that order.
     """
     means = np.asarray(hmm.means_, dtype=float)
     yield_index = config.REGIME_FEATURES.index("real_yield_5d_delta")
-    heat_index = config.REGIME_FEATURES.index("news_heat")
 
-    stress_state = int(np.argmax(means[:, heat_index]))
-    labels: Dict[int, str] = {stress_state: _STRESS_LABEL}
-
-    remaining = [s for s in range(means.shape[0]) if s != stress_state]
-    remaining.sort(key=lambda s: means[s, yield_index])
-    ordered_labels = [label for label in config.REGIME_LABELS if label != _STRESS_LABEL]
-
-    for state, label in zip(remaining, ordered_labels):
-        labels[state] = label
-    return labels
+    states = sorted(range(means.shape[0]), key=lambda s: means[s, yield_index])
+    return {state: label for state, label in zip(states, config.REGIME_LABELS)}
 
 
 def fit(conn) -> Optional[RegimeModel]:
@@ -262,7 +263,7 @@ def latest_feature_row(conn) -> Optional[Dict[str, float]]:
     recent state_vectors rows. None when there is not enough history."""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT ts, real_yield_5d_delta, dxy, curve_2s10s, news_heat "
+            "SELECT ts, real_yield_5d_delta, dxy, curve_2s10s "
             "FROM state_vectors ORDER BY ts DESC LIMIT 2"
         )
         rows = cur.fetchall()
@@ -275,7 +276,6 @@ def latest_feature_row(conn) -> Optional[Dict[str, float]]:
         "real_yield_5d_delta": _num(newest[1]),
         "dxy_change": None if (dxy_now is None or dxy_prev is None) else dxy_now - dxy_prev,
         "curve_2s10s": _num(newest[3]),
-        "news_heat": _num(newest[4]),
     }
 
 

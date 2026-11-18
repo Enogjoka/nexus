@@ -294,8 +294,11 @@ def test_weekly_report_is_honest_when_there_is_nothing_to_report(_reports_to_tmp
 # --------------------------------------------------------------------------
 
 
-def test_ctx_gains_macro_regime_from_state():
-    state = {"macro_regime": "RISK_OFF", "1h": {"price": 4100.0, "indicators": {"rsi14": 50.0}}}
+def test_ctx_gains_macro_regime_from_state(monkeypatch):
+    # Task FIX2: STATE carries the regime brain's LABEL, translated through the
+    # config bridge. A test label bridged to RISK_OFF proves the wiring.
+    monkeypatch.setitem(config.REGIME_TO_VALIDATOR, "TST_BRIDGED_LABEL", "RISK_OFF")
+    state = {"macro_regime": "TST_BRIDGED_LABEL", "1h": {"price": 4100.0, "indicators": {"rsi14": 50.0}}}
     ctx = analysis._build_validator_ctx(state, _FUTURE)
     assert ctx["macro_regime"] == "RISK_OFF"
 
@@ -306,10 +309,13 @@ def test_ctx_macro_regime_is_none_when_absent():
 
 
 @requires_db
-def test_rule5_fires_end_to_end_through_the_new_ctx_wiring():
-    """Integration: the regime brain publishes RISK_OFF -> the analyst's ctx
-    carries it -> validator RULE 5 penalizes shorting the safe haven."""
-    STATE.update_market_data("macro_regime", "RISK_OFF")
+def test_rule5_fires_end_to_end_through_the_new_ctx_wiring(monkeypatch):
+    """Integration: the regime brain publishes a label the bridge maps to
+    RISK_OFF -> the analyst's ctx carries RISK_OFF -> validator RULE 5
+    penalizes shorting the safe haven. (Task FIX2: no shipped label maps to
+    RISK_OFF, so the test bridges its own.)"""
+    monkeypatch.setitem(config.REGIME_TO_VALIDATOR, "TST_BRIDGED_LABEL", "RISK_OFF")
+    STATE.update_market_data("macro_regime", "TST_BRIDGED_LABEL")
 
     sig = SignalAnchors(
         direction="SHORT", entry_anchor="H1_EMA20", entry_offset_pips=0.0,
@@ -334,6 +340,59 @@ def test_rule5_fires_end_to_end_through_the_new_ctx_wiring():
     assert verdict.grade == "A"                                   # A+ capped to A
     assert verdict.confidence == 80 - config.MACRO_DIVERGENCE_PENALTY
     assert any("safe-haven" in reason for reason in verdict.reasons)
+
+
+# --------------------------------------------------------------------------
+# Task FIX2: a trained regime leaves the validator exactly as it was
+# --------------------------------------------------------------------------
+
+
+def test_fix2_every_regime_label_bridges_to_none():
+    assert set(config.REGIME_TO_VALIDATOR) == set(config.REGIME_LABELS)
+    assert all(value is None for value in config.REGIME_TO_VALIDATOR.values())
+    for label in config.REGIME_LABELS:
+        state = {"macro_regime": label, "1h": {"price": 4100.0, "indicators": {"rsi14": 50.0}}}
+        assert analysis._build_validator_ctx(state, _FUTURE)["macro_regime"] is None
+
+
+@pytest.mark.parametrize("value", ["RISK_OFF", "STRESS", "some_unknown_label", 3, ""])
+def test_fix2_anything_the_bridge_does_not_know_reaches_the_validator_as_none(value):
+    ctx = analysis._build_validator_ctx({"macro_regime": value}, _FUTURE)
+    assert ctx["macro_regime"] is None
+
+
+@requires_db
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_fix2_validator_verdict_is_identical_under_every_label_to_no_regime(direction):
+    """The behaviour the desk had while the regime could never train
+    (macro_regime None -> RULE 5 SKIPPED_NO_DATA) is exactly the behaviour it
+    has under every label the trained regime can now publish."""
+    sig = SignalAnchors(
+        direction=direction, entry_anchor="H1_EMA20", entry_offset_pips=0.0,
+        stop_anchor="H1_EMA50", stop_offset_pips=0.0, tp1_rr=1.5, tp2_rr=3.0,
+    )
+    stop, tp1, tp2 = (4090.0, 4115.0, 4130.0) if direction == "LONG" else (4110.0, 4085.0, 4070.0)
+    resolved = ResolvedSignal(
+        entry_price=4100.0, stop_price=stop, tp1_price=tp1,
+        tp2_price=tp2, risk_per_unit=10.0, warnings=[],
+    )
+    base = {
+        "1h": {"price": 4100.0, "regime": "RANGE", "indicators": {"rsi14": 50.0}},
+        "4h": {"regime": "RANGE", "indicators": {"rsi14": 50.0}},
+        "1d": {"regime": "RANGE"},
+    }
+    cycle = datetime(2099, 6, 1, 8, 0, tzinfo=timezone.utc)
+
+    def verdict_for(state):
+        ctx = analysis._build_validator_ctx(state, cycle)
+        ctx["symbol"] = "TST_LL_FIX2"
+        return validate(sig, resolved, "A+", 80, ctx)
+
+    today = verdict_for(base)  # no macro_regime at all: the desk until FIX2
+    assert "RULE5_MACRO_DIVERGENCE" not in today.rules_fired
+    assert any("RULE5 MACRO: SKIPPED_NO_DATA" in reason for reason in today.reasons)
+    for label in config.REGIME_LABELS:
+        assert verdict_for({**base, "macro_regime": label}) == today, label
 
 
 # --------------------------------------------------------------------------

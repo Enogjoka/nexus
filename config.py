@@ -178,10 +178,10 @@ EVENT_LOOKAHEAD_MINUTES = 120  # window upcoming_events() returns to the validat
 NEWS_FEEDS = {
     # Kitco: URL moved, restore when confirmed (kitco.com/rss/KitcoNews.xml and
     # trivial variants all 404 with no redirect; a dead feed is noise, not coverage).
-    "Mining.com": "https://www.mining.com/feed/",
+    # Task FIX2: Mining.com (403 on every poll; no row since 2026-10-24) and BLS
+    # (404 on every poll; never produced a row) removed for the same reason.
     "GoogleNews_Gold": "https://news.google.com/rss/search?q=gold+OR+XAUUSD&hl=en-US&gl=US&ceid=US:en",
     "Fed": "https://www.federalreserve.gov/feeds/press_all.xml",
-    "BLS": "https://www.bls.gov/feed/news_release/bls_all.rss",
     "MarketWatch": "https://feeds.marketwatch.com/marketwatch/topstories/",
 }
 # Sent as the User-Agent on every feed GET. Some sites (e.g. BLS) block all
@@ -190,6 +190,15 @@ NEWS_USER_AGENT = "NEXUS/1.0 (+private research)"
 NEWS_POLL_MINUTES = 15
 NEWS_FETCH_TIMEOUT_SECONDS = 15  # requests per-call timeout for each feed GET
 NEWS_HEAT_LOOKBACK_HOURS = 6
+# Task FIX2: news_heat_z replaces tanh(count/10), which sat at ~1.0 permanently.
+# z = (articles in the last NEWS_HEAT_LOOKBACK_HOURS - mean) / stdev, where mean
+# and stdev come from the trailing NEWS_HEAT_Z_BASELINE_DAYS of non-overlapping
+# 6-hour counts in news_articles, clipped to +/- NEWS_HEAT_Z_CLIP. With less than
+# NEWS_HEAT_Z_MIN_HISTORY_DAYS of history the value is None, never a guess.
+# 0 = a normal 6 hours, +2 = unusually busy, -2 = unusually quiet.
+NEWS_HEAT_Z_BASELINE_DAYS = 30
+NEWS_HEAT_Z_MIN_HISTORY_DAYS = 7
+NEWS_HEAT_Z_CLIP = 3.0
 # Stage-1 keyword prefilter (case-insensitive substring match). An article
 # passes if: >=1 GOLD_DIRECT hit, OR >=2 distinct GOLD_MACRO hits, OR >=2
 # distinct GOLD_GEOPOLITICAL hits. Includes the v4 seed words.
@@ -227,7 +236,7 @@ RAG_DIM_RANGES = {
     "dxy": (90.0, 120.0),
     "cot_mm_net_pctile": (0.0, 100.0),
     "comex_coverage": (0.0, 50.0),
-    "news_heat": (0.0, 1.0),
+    "news_heat_z": (-3.0, 3.0),  # Task FIX2: replaces news_heat (0-1, saturated), same slot
     "minutes_to_next_high_event": (0.0, 120.0),
     "fix_window": (0.0, 1.0),
 }
@@ -256,17 +265,22 @@ RAG_LINK_WINDOW_MINUTES = 90  # how far back a signal may reach for its state ve
 RAG_WILSON_Z = 1.96          # 95% confidence
 
 # REGIME (fusion/regime.py) — an HMM over the MACRO state, not price.
-REGIME_N_STATES = 4
+# Task FIX2: macro drivers only, three states, no STRESS. News is not macro,
+# and the old news_heat was saturated noise (TROUBLESHOOT_2026-11-13 F-10). A
+# stress state returns only with a real stress input.
+REGIME_N_STATES = 3
 REGIME_MIN_ROWS = 168        # 1 week of hourly rows; below this we refuse to train
 REGIME_RETRAIN_HOURS = 24
-REGIME_FEATURES = ["real_yield_5d_delta", "dxy_change", "curve_2s10s", "news_heat"]
-REGIME_LABELS = ["YIELDS_FALLING", "NEUTRAL", "YIELDS_RISING", "STRESS"]
+REGIME_FEATURES = ["real_yield_5d_delta", "dxy_change", "curve_2s10s"]
+REGIME_LABELS = ["YIELDS_FALLING", "NEUTRAL", "YIELDS_RISING"]  # ranked by real-yield change
 # Mapping is CONFIG, not code: risk/validator.py RULE 5 owns the vocabulary it
 # reacts to ("RISK_OFF") and is UNTOUCHABLE. Regime labels are this module's own
-# vocabulary; this dict is the only place the two are bridged. A None means the
-# validator sees no macro_regime and RULE 5 skips.
+# vocabulary; this dict is the only place the two are bridged, and
+# ai/analysis.py applies it when it builds the validator's context. A None
+# means the validator sees no macro_regime and RULE 5 skips (SKIPPED_NO_DATA).
+# Task FIX2: EVERY label maps to None, so a trained regime leaves the validator
+# exactly as it behaved while the regime could not train.
 REGIME_TO_VALIDATOR = {
-    "STRESS": "RISK_OFF",
     "YIELDS_FALLING": None,
     "NEUTRAL": None,
     "YIELDS_RISING": None,

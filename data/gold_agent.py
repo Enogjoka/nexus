@@ -43,6 +43,12 @@ _TIMEFRAME_YF_INTERVAL = {"1h": "1h", "4h": "4h", "1d": "1d"}
 _TIMEFRAME_YF_PERIOD = {"1h": "60d", "4h": "120d", "1d": "2y"}
 
 _FETCH_TIMEOUT_SECONDS = 20
+
+# Task FIX2: (symbol, timeframe, bar ts) of every anomaly already reported in
+# this process. Each poll re-scans the whole lookback window, so without this
+# one historic bar is re-logged on every poll (the 2026-01-30 D1 bar: 2,188
+# times in the week to 13 Nov). Only the data agent's thread writes it.
+_reported_anomalies: set = set()
 _DXY_TREND_LOOKBACK_BARS = 6  # need bar N and bar N-5 for a 5-bar trend
 
 
@@ -306,9 +312,9 @@ def persist_candles(conn, symbol: str, timeframe: str, df: pd.DataFrame) -> int:
     """
     Upsert candles: ON CONFLICT (symbol, timeframe, ts) DO NOTHING. Bars
     flagged by detect_anomalies() are stored with is_anomaly=TRUE and a
-    warning is logged for each — anomalous bars are never dropped.
-    Returns the number of rows attempted (some may be skipped by the
-    ON CONFLICT clause if already stored).
+    warning is logged for each, once per process (Task FIX2) — anomalous
+    bars are never dropped. Returns the number of rows attempted (some may be
+    skipped by the ON CONFLICT clause if already stored).
     """
     anomaly_flags = detect_anomalies(df, timeframe)
 
@@ -316,10 +322,13 @@ def persist_candles(conn, symbol: str, timeframe: str, df: pd.DataFrame) -> int:
     for idx, row in df.iterrows():
         is_anomaly = bool(anomaly_flags.loc[idx])
         if is_anomaly:
-            logger.warning(
-                "anomaly detected: symbol=%s timeframe=%s ts=%s close=%.5f",
-                symbol, timeframe, row["ts"], row["close"],
-            )
+            key = (symbol, timeframe, row["ts"])
+            if key not in _reported_anomalies:
+                _reported_anomalies.add(key)
+                logger.warning(
+                    "anomaly detected: symbol=%s timeframe=%s ts=%s close=%.5f",
+                    symbol, timeframe, row["ts"], row["close"],
+                )
         volume = row["volume"]
         rows.append(
             (

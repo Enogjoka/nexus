@@ -204,3 +204,52 @@ def test_calendar_feed_triggers_validator_rule1_wait():
     assert verdict.action == "WAIT"
     assert "RULE1_EVENT_BLOCK" in verdict.rules_fired
     assert any("high-impact event" in r for r in verdict.reasons)
+
+
+# --------------------------------------------------------------------------
+# Task FIX2: the calendar records its own last SUCCESSFUL poll
+# --------------------------------------------------------------------------
+
+
+def _offline_cycle(monkeypatch, events):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def no_db():
+        yield None
+
+    monkeypatch.setattr(cal, "fetch_calendar", lambda: events)
+    monkeypatch.setattr(cal, "persist_events", lambda conn, evs: len(evs))
+    monkeypatch.setattr(cal, "upcoming_events", lambda conn, now_utc: [])
+    monkeypatch.setattr(cal.database, "get_conn", no_db)
+
+
+def test_a_successful_poll_records_its_time(monkeypatch):
+    monkeypatch.delitem(STATE.market_data, "calendar", raising=False)
+    _offline_cycle(monkeypatch, [{"name": "CPI"}])
+    now = datetime(2099, 6, 1, 8, 0, tzinfo=timezone.utc)
+    cal.run_calendar_cycle(now)
+    assert STATE.get_market_data("calendar") == {
+        "fetched_at": now.isoformat(), "last_success_at": now.isoformat(),
+    }
+
+
+def test_an_empty_week_is_still_a_successful_poll(monkeypatch):
+    monkeypatch.delitem(STATE.market_data, "calendar", raising=False)
+    _offline_cycle(monkeypatch, [])  # reached and parsed, nothing scheduled
+    now = datetime(2099, 6, 1, 8, 0, tzinfo=timezone.utc)
+    cal.run_calendar_cycle(now)
+    assert STATE.get_market_data("calendar")["last_success_at"] == now.isoformat()
+
+
+def test_a_failed_poll_keeps_the_prior_success_time(monkeypatch):
+    monkeypatch.delitem(STATE.market_data, "calendar", raising=False)
+    first = datetime(2099, 6, 1, 8, 0, tzinfo=timezone.utc)
+    later = first + timedelta(hours=4)
+    _offline_cycle(monkeypatch, [{"name": "CPI"}])
+    cal.run_calendar_cycle(first)
+    _offline_cycle(monkeypatch, None)  # feed unreachable
+    cal.run_calendar_cycle(later)
+    assert STATE.get_market_data("calendar") == {
+        "fetched_at": later.isoformat(), "last_success_at": first.isoformat(),
+    }

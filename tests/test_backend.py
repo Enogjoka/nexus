@@ -1229,3 +1229,70 @@ def test_the_routine_supervisor_heartbeat_line_is_not_stored_but_a_warning_is(ag
         ]
     finally:
         database.execute("DELETE FROM agent_log WHERE message LIKE %s", (f"%{MARK}%",))
+
+
+# ==========================================================================
+# Task FIX2: sensor freshness = each sensor's LAST SUCCESSFUL POLL
+# ==========================================================================
+
+
+_FRESH_NOW = datetime(2026, 11, 13, 15, 0, tzinfo=timezone.utc)
+_BOOT = _FRESH_NOW - timedelta(hours=2)
+
+
+def test_heartbeat_sensor_names_are_unchanged():
+    # The Observatory reads these keys; FIX2 changed only where three of them come from.
+    assert set(backend.HEARTBEAT_SENSORS) == {
+        "candles", "state_vectors", "macro_observations", "cot_reports", "econ_events", "news_articles",
+    }
+    assert backend.HEARTBEAT_SENSORS["macro_observations"] == ("state", "macro")
+    assert backend.HEARTBEAT_SENSORS["econ_events"] == ("state", "calendar")
+    assert backend.HEARTBEAT_SENSORS["news_articles"] == ("state", "news")
+
+
+@pytest.mark.parametrize("key", ["macro", "calendar"])
+def test_sensor_age_is_the_time_since_its_last_successful_poll(key, monkeypatch):
+    last = _FRESH_NOW - timedelta(seconds=90)
+    monkeypatch.setitem(STATE.market_data, key, {"fetched_at": _FRESH_NOW.isoformat(),
+                                                 "last_success_at": last.isoformat()})
+    assert backend.sensor_success_age_s(_FRESH_NOW, key, _BOOT) == 90
+
+
+@pytest.mark.parametrize("record", [None, {}, {"last_success_at": None}, {"last_success_at": "garbage"}])
+@pytest.mark.parametrize("key", ["macro", "calendar"])
+def test_a_sensor_that_never_succeeded_ages_from_boot(key, record, monkeypatch):
+    if record is None:
+        monkeypatch.delitem(STATE.market_data, key, raising=False)
+    else:
+        monkeypatch.setitem(STATE.market_data, key, record)
+    assert backend.sensor_success_age_s(_FRESH_NOW, key, _BOOT) == 7200  # two hours since boot
+
+
+def test_a_naive_success_timestamp_is_read_as_utc(monkeypatch):
+    naive = (_FRESH_NOW - timedelta(seconds=30)).replace(tzinfo=None)
+    monkeypatch.setitem(STATE.market_data, "macro", {"last_success_at": naive.isoformat()})
+    assert backend.sensor_success_age_s(_FRESH_NOW, "macro", _BOOT) == 30
+
+
+@requires_db
+def test_one_poll_reports_macro_and_calendar_from_their_last_success(ops_db, alerts, monkeypatch):
+    now = datetime.now(timezone.utc)
+    monkeypatch.setitem(STATE.market_data, "macro",
+                        {"last_success_at": (now - timedelta(seconds=120)).isoformat()})
+    monkeypatch.setitem(STATE.market_data, "calendar",
+                        {"last_success_at": (now - timedelta(hours=3)).isoformat()})
+    monkeypatch.setattr(STATE, "last_model_success_at", None, raising=False)
+
+    sup = make_supervisor([backend.Agent("sub", lambda: None, backend.KIND_SUBSCRIBER)], ops_heartbeat=True)
+    sup.start_all()
+    watermark = _max_heartbeat_id()
+    try:
+        sup.poll_once()
+        sup.wait_ops_heartbeat()
+        row_id = database.fetch("SELECT max(id) FROM ops_heartbeats WHERE id > %s", (watermark,))[0][0]
+        sensors = _heartbeat_row(row_id)[-1]
+        assert 120 <= sensors["macro_observations"] <= 140     # not null, and not an observation date
+        assert 3 * 3600 <= sensors["econ_events"] <= 3 * 3600 + 20  # not the newest event row
+    finally:
+        database.execute("DELETE FROM ops_heartbeats WHERE id > %s", (watermark,))
+        settle(sup)
