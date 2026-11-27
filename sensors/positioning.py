@@ -60,6 +60,12 @@ _COMEX_URL = "https://www.cmegroup.com/delivery_reports/Gold_Stocks.xls"
 _COMEX_TIMEOUT_SECONDS = 20
 _MIN_PCTILE_WEEKS = 26  # never compute a percentile from thinner history than this
 
+# Task P1: the COMEX warehouse scraper is switched off (a broken sensor). The
+# code stays; the cycle neither fetches nor persists COMEX stocks, and
+# comex_coverage is None rather than derived from the last stored comex_stocks
+# row — no forward-fill. COT and GLD are unaffected.
+COMEX_ENABLED = False
+
 _DERIVED_KEYS = ("cot_mm_net", "cot_mm_net_pctile", "etf_flow_5d", "comex_coverage")
 
 _COT_EXPECTED_KEYS = {
@@ -405,7 +411,7 @@ def _percentile_rank(values: List[float], target: float) -> float:
     return count_le / len(values) * 100.0
 
 
-def compute_derived(conn) -> Dict[str, Optional[float]]:
+def compute_derived(conn, comex_enabled: Optional[bool] = None) -> Dict[str, Optional[float]]:
     """
     Derive the small numeric positioning summary from whatever is currently
     persisted (not just this cycle's fetch — a source that succeeded on a
@@ -418,8 +424,12 @@ def compute_derived(conn) -> Dict[str, Optional[float]]:
                              exist (never a percentile from thin history)
       etf_flow_5d          = None -- no tonnage source yet (see module docstring)
       comex_coverage       = latest registered_oz / (latest open_interest * 100)
-                             (100 oz/contract); None if either is absent
+                             (100 oz/contract); None if either is absent,
+                             and always None while COMEX is switched off
+                             (COMEX_ENABLED, overridable via comex_enabled)
     """
+    if comex_enabled is None:
+        comex_enabled = COMEX_ENABLED
     cot_rows = _latest_cot_rows(conn, config.COT_PCTILE_LOOKBACK_WEEKS)
     cot_mm_net = float(cot_rows[0][1]) if cot_rows and cot_rows[0][1] is not None else None
 
@@ -432,8 +442,8 @@ def compute_derived(conn) -> Dict[str, Optional[float]]:
     etf_flow_5d = None  # NULL-tolerant: no tonnage source yet (honest scope reduction)
 
     latest_open_interest = cot_rows[0][2] if cot_rows and cot_rows[0][2] is not None else None
-    registered = _latest_comex_registered(conn)
     comex_coverage = None
+    registered = _latest_comex_registered(conn) if comex_enabled else None
     if registered is not None and latest_open_interest:
         comex_coverage = registered / (float(latest_open_interest) * 100.0)
 
@@ -466,9 +476,11 @@ def run_positioning_cycle(now_utc: datetime) -> dict:
         logger.warning("run_positioning_cycle: GLD flow-proxy fetch failed; continuing")
     gld_tonnes = fetch_gld_tonnes()  # always None this task; see module docstring
 
-    comex = fetch_comex_stocks()
-    if comex is None:
-        logger.warning("run_positioning_cycle: COMEX fetch failed; continuing")
+    comex = None
+    if COMEX_ENABLED:
+        comex = fetch_comex_stocks()
+        if comex is None:
+            logger.warning("run_positioning_cycle: COMEX fetch failed; continuing")
 
     try:
         with database.get_conn() as conn:

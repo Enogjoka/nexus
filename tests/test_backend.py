@@ -37,14 +37,12 @@ def settle(supervisor, timeout=5.0):
 # ---------------------------------------------------------------------------
 
 
-def test_registry_lists_sixteen_agents_in_brief_order():
-    # Task 16 appended kernel-watchdog and doctrine. They sit last rather than
-    # first because the kernel is CONSTRUCTED in main() before any agent thread
-    # starts — Ring 0 is live regardless of its watchdog's position here.
+def test_registry_lists_eleven_agents_in_brief_order():
+    # Task P1 retired paper-engine, kernel-watchdog, basis, pod-agent and
+    # position-engine (the execution path). The rest keep their start order.
     assert [a.name for a in backend.AGENTS] == [
         "data",
         "analysis-scheduler",
-        "paper-engine",
         "telegram",
         "fred",
         "positioning",
@@ -53,11 +51,7 @@ def test_registry_lists_sixteen_agents_in_brief_order():
         "state-vector",
         "regime",
         "learning",
-        "kernel-watchdog",
         "doctrine",
-        "basis",
-        "pod-agent",
-        "position-engine",
     ]
 
 
@@ -70,12 +64,9 @@ def test_registry_kinds_are_valid_and_subscribers_are_the_bus_agents():
     # observed being restarted to death in the first live run.
     assert subscribers == {
         "analysis-scheduler",
-        "paper-engine",
         "telegram",
         "state-vector",
         "regime",
-        "pod-agent",
-        "position-engine",
     }
 
 
@@ -87,20 +78,12 @@ def test_every_subscriber_in_the_registry_really_subscribes_and_returns():
     """
     import inspect
 
-    # Task 21 injects the router into two subscribers, so their registry entry
-    # is a thunk rather than the function itself. The property still holds one
-    # level down; this maps each such agent to the implementation that really
-    # subscribes, so the check keeps its teeth instead of being skipped.
-    injected = {
-        "pod-agent": backend.exec_.pod_agent.run_pod_agent,
-        "position-engine": backend.exec_.position_engine.run_position_engine,
-    }
-
+    # Task P1 retired the two router-injected subscribers (pod-agent,
+    # position-engine); every remaining subscriber is registered directly.
     for agent in backend.AGENTS:
         if agent.kind != backend.KIND_SUBSCRIBER:
             continue
-        target = injected.get(agent.name, agent.target)
-        source = inspect.getsource(target)
+        source = inspect.getsource(agent.target)
         assert "BUS.subscribe(" in source, (
             f"{agent.name} is registered as a subscriber but never calls BUS.subscribe"
         )
@@ -1100,7 +1083,12 @@ def test_every_agent_module_in_the_repo_has_a_named_agent():
     from pathlib import Path as _Path
 
     repo = _Path(backend.__file__).resolve().parent
-    deliberately_other = {"core.state", "ops.promotion", "scripts.run_one_cycle"}
+    deliberately_other = {
+        "core.state",
+        "ops.promotion",
+        "scripts.run_one_cycle",
+        "ops.maintenance.archive_test_residue",  # Task P1: operator CLI, never runs in the backend
+    }
     unmapped = []
     for path in sorted(repo.rglob("*.py")):
         rel = path.relative_to(repo)

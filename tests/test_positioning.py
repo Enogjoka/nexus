@@ -328,10 +328,15 @@ def test_compute_derived_comex_coverage_hand_computed():
                 "INSERT INTO comex_stocks (ts, registered_oz, eligible_oz) VALUES (%s, %s, %s)",
                 (comex_date, 1_000_000, 2_000_000),
             )
-        derived = pos.compute_derived(conn)
+        derived = pos.compute_derived(conn, comex_enabled=True)
+        derived_off = pos.compute_derived(conn)  # Task P1: COMEX switched off by default
 
     # 1,000,000 registered_oz / (500 contracts * 100 oz/contract) = 20.0 exactly.
     assert derived["comex_coverage"] == 20.0
+    # Switched off, a stored comex_stocks row is never forward-filled into coverage.
+    assert pos.COMEX_ENABLED is False
+    assert derived_off["comex_coverage"] is None
+    assert derived_off["cot_mm_net"] == derived["cot_mm_net"]  # COT stays live
 
 
 @requires_db
@@ -349,7 +354,7 @@ def test_compute_derived_comex_coverage_none_when_oi_missing():
                 "INSERT INTO comex_stocks (ts, registered_oz, eligible_oz) VALUES (%s, %s, %s)",
                 (comex_date, 1_000_000, 2_000_000),
             )
-        derived = pos.compute_derived(conn)
+        derived = pos.compute_derived(conn, comex_enabled=True)
 
     assert derived["comex_coverage"] is None
 
@@ -413,6 +418,7 @@ def test_fetch_gld_flow_proxy_rejects_nan_close(monkeypatch):
 @requires_db
 def test_cycle_survives_dead_cot_source_others_persist(monkeypatch):
     now = datetime(2099, 8, 1, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(pos, "COMEX_ENABLED", True)  # the COMEX path, as it was before Task P1
 
     monkeypatch.setattr(pos, "fetch_cot", lambda: None)  # simulated dead source
     monkeypatch.setattr(
@@ -435,3 +441,40 @@ def test_cycle_survives_dead_cot_source_others_persist(monkeypatch):
         "SELECT registered_oz, eligible_oz FROM comex_stocks WHERE ts = %s", (now.date(),)
     )
     assert comex_row and float(comex_row[0][0]) == 1_500_000.0
+
+
+# --------------------------------------------------------------------------
+# Task P1: the COMEX warehouse scraper is switched off; COT stays live
+# --------------------------------------------------------------------------
+
+
+@requires_db
+def test_cycle_with_comex_off_never_fetches_comex_and_cot_stays_live(monkeypatch):
+    now = datetime(2099, 8, 2, 12, tzinfo=timezone.utc)
+    comex_calls = []
+    cot_calls = []
+
+    def _cot():
+        cot_calls.append(1)
+        return [{"report_date": date(2099, 8, 1), "mm_long": 300, "mm_short": 100,
+                 "mm_net": 200, "open_interest": 500}]
+
+    monkeypatch.setattr(pos, "fetch_cot", _cot)
+    monkeypatch.setattr(pos, "fetch_gld_flow_proxy", lambda: None)
+    monkeypatch.setattr(pos, "fetch_comex_stocks", lambda: comex_calls.append(1) or (1_500_000.0, 2_500_000.0))
+
+    # A COMEX row already stored must not be forward-filled into coverage.
+    database.execute(
+        "INSERT INTO comex_stocks (ts, registered_oz, eligible_oz) VALUES (%s, %s, %s)",
+        (date(2099, 8, 1), 1_000_000, 2_000_000),
+    )
+
+    derived = pos.run_positioning_cycle(now)
+
+    assert pos.COMEX_ENABLED is False
+    assert comex_calls == []  # the scraper is never called
+    assert cot_calls == [1]  # COT is still fetched
+    assert derived["cot_mm_net"] == 200.0
+    assert derived["comex_coverage"] is None
+    assert database.fetch("SELECT 1 FROM comex_stocks WHERE ts = %s", (now.date(),)) == []
+

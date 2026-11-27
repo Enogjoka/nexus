@@ -61,15 +61,11 @@ import ai.analysis
 import ai.doctrine
 import data.gold_agent
 import data.mt5_bridge
-import exec_.paper_engine
-import exec_.pod_agent
-import exec_.position_engine
 import exec_.router
 import fusion.learning_loop
 import fusion.regime
 import fusion.state_vector
 import ops.telegram_bot
-import sensors.basis
 import sensors.calendar_agent
 import sensors.fred
 import sensors.news
@@ -98,7 +94,6 @@ class Agent(NamedTuple):
 AGENTS: List[Agent] = [
     Agent("data", data.gold_agent.run_data_agent, KIND_LOOP),
     Agent("analysis-scheduler", ai.analysis.run_scheduler, KIND_SUBSCRIBER),
-    Agent("paper-engine", exec_.paper_engine.run_paper_engine, KIND_SUBSCRIBER),
     # Telegram is a hybrid: it subscribes, then long-polls only when a token is
     # configured. Declaring it "subscriber" is the safe classification — an
     # unconfigured bot returns straight away and must NOT be restarted, while a
@@ -117,20 +112,63 @@ AGENTS: List[Agent] = [
     # classification. The registry must describe the agent that exists.
     Agent("regime", fusion.regime.run_regime_agent, KIND_SUBSCRIBER),
     Agent("learning", fusion.learning_loop.run_learning_loop, KIND_LOOP),
-    # Appended rather than placed first, even though Ring 0 "boots first":
-    # the kernel is CONSTRUCTED in main() before any agent thread starts, so
-    # it is already live regardless of where its watchdog sits in this list.
-    # Reordering the existing entries would change a start order that has
-    # been verified in a live run, to no benefit.
-    Agent("kernel-watchdog", lambda: get_kernel().run_kernel_watchdog(), KIND_LOOP),
     Agent("doctrine", ai.doctrine.run_doctrine_agent, KIND_LOOP),
-    # Task 21: pods go live. The basis sensor feeds S3; the pod agent sweeps
-    # the pods and submits their intents; the position engine owns every
-    # router-opened position from fill to close.
-    Agent("basis", sensors.basis.run_basis_agent, KIND_LOOP),
-    Agent("pod-agent", lambda: exec_.pod_agent.run_pod_agent(get_router()), KIND_SUBSCRIBER),
-    Agent("position-engine", lambda: exec_.position_engine.run_position_engine(get_router()), KIND_SUBSCRIBER),
 ]
+
+# Task P1: the automatic execution path is retired. NEXUS places no orders and
+# opens, fills and manages no position. These agents' files stay in place, but
+# none of them may ever be registered again: main() refuses to start if one is.
+#   paper-engine     fills paper signals (signals -> OPEN -> closed)
+#   kernel-watchdog  KILL-file flatten, equity read and broker reconcile, all
+#                    through the bridge (kill switch inert until P6)
+#   basis            the S3 pod's sensor (broken; GC=F futures vs spot)
+#   pod-agent        sweeps the pods and submits their intents to the router
+#   position-engine  manages router-opened positions and closes them
+RETIRED_AGENT_NAMES = frozenset(
+    {"paper-engine", "kernel-watchdog", "basis", "pod-agent", "position-engine"}
+)
+# (module, qualified name) of each retired entry point. Matched against a
+# registered target directly, and against the names a wrapper thunk calls, so
+# a retired agent cannot come back under a new name or inside a lambda.
+RETIRED_AGENT_TARGETS = frozenset(
+    {
+        ("exec_.paper_engine", "run_paper_engine"),
+        ("risk.kernel", "Kernel.run_kernel_watchdog"),
+        ("sensors.basis", "run_basis_agent"),
+        ("exec_.pod_agent", "run_pod_agent"),
+        ("exec_.position_engine", "run_position_engine"),
+    }
+)
+_RETIRED_FUNCTION_NAMES = frozenset(qualname.rsplit(".", 1)[-1] for _, qualname in RETIRED_AGENT_TARGETS)
+
+
+def retired_agents_in(agents: Iterable[Agent]) -> List[str]:
+    """Names of the registry entries that are retired agents (empty when clean)."""
+    found = []
+    for agent in agents:
+        target = getattr(agent.target, "__func__", agent.target)
+        key = (getattr(target, "__module__", None), getattr(target, "__qualname__", None))
+        code = getattr(target, "__code__", None)
+        called = set(code.co_names) if code is not None else set()
+        if (
+            agent.name in RETIRED_AGENT_NAMES
+            or key in RETIRED_AGENT_TARGETS
+            or called & _RETIRED_FUNCTION_NAMES
+        ):
+            found.append(agent.name)
+    return found
+
+
+def refuse_retired_agents(agents: Iterable[Agent]) -> None:
+    """Startup guard: one CRITICAL line and exit 1 if a retired agent is registered."""
+    found = retired_agents_in(agents)
+    if found:
+        logger.critical(
+            "refusing to start: retired agent(s) registered: %s — the execution path is "
+            "retired (task P1) and must not be re-enabled",
+            ", ".join(found),
+        )
+        raise SystemExit(1)
 
 _RESTART_WINDOW_SECONDS = 3600.0
 
@@ -1073,6 +1111,8 @@ class Supervisor:
 
 def main() -> int:
     configure_logging()
+    # Task P1: before anything is touched — no database, no bridge, no thread.
+    refuse_retired_agents(AGENTS)
     # Records queue from the first line; the writer starts once boot has
     # proved the database and applied migrations (agent_log exists).
     agent_log = attach_agent_log()
