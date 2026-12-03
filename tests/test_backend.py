@@ -1088,6 +1088,8 @@ def test_every_agent_module_in_the_repo_has_a_named_agent():
         "ops.promotion",
         "scripts.run_one_cycle",
         "ops.maintenance.archive_test_residue",  # Task P1: operator CLI, never runs in the backend
+        "ops.maintenance.backup_db",  # Task P1b: systemd job, never runs in the backend
+        "ops.maintenance.restore_test",  # Task P1b: systemd job, never runs in the backend
     }
     unmapped = []
     for path in sorted(repo.rglob("*.py")):

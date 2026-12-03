@@ -244,6 +244,13 @@ def check_env_keys(report: Report, config) -> None:
     report.add("optional env keys", INFO,
                f"SET: {', '.join(optional) or 'none'} — no agent reads these today")
 
+    # Task P1b: the Healthchecks.io ping URLs. Optional (a missing key means no
+    # ping); each is shown only as SET or not set — the URL is a credential.
+    health = getattr(config, "HEALTHCHECK_ENV", [])
+    if health:
+        report.add("healthchecks keys", INFO,
+                   ", ".join(f"{k} {'SET' if os.environ.get(k) else 'not set'}" for k in health))
+
 
 def check_packages(report: Report) -> None:
     requirements = REPO_ROOT / "requirements.txt"

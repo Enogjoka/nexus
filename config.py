@@ -582,6 +582,9 @@ PREFLIGHT_REQUIRED_ENV = [
 ]
 # Defined below but read by no agent. Reported, never required.
 PREFLIGHT_OPTIONAL_ENV = ["OPENAI_API_KEY", "GEMINI_API_KEY", "FINNHUB_API_KEY"]
+# Task P1b: Healthchecks.io ping URLs. Optional: a missing key means no ping.
+# Preflight prints each as SET or not set, never a value.
+HEALTHCHECK_ENV = ["HC_PING_DESK", "HC_PING_BACKUP", "HC_PING_RESTORE"]
 # The only stage a migration may land at. Promotion is a separate, earned act.
 PREFLIGHT_REQUIRED_STAGE = "PAPER"
 
@@ -596,3 +599,25 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_IDS = os.environ.get("TELEGRAM_CHAT_IDS")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 HMAC_SECRET = os.environ.get("HMAC_SECRET")
+# Task P1b: Healthchecks.io ping URLs (the URL itself is the credential).
+HC_PING_DESK = os.environ.get("HC_PING_DESK")
+HC_PING_BACKUP = os.environ.get("HC_PING_BACKUP")
+HC_PING_RESTORE = os.environ.get("HC_PING_RESTORE")
+
+# OPS (Task P1b) — backups, the monthly restore test and the outside alarm.
+HEALTHCHECK_TIMEOUT_SECONDS = 10        # every Healthchecks.io ping
+DESK_PING_SECONDS = 300                 # desk-alive ping cadence while healthy
+DESK_PING_FAIL_LOG_SECONDS = 3600       # a failing ping is logged at most this often
+DESK_PING_DB_TIMEOUT_MS = 5000          # the "database answers" probe
+BACKUP_DIR = "/home/nexus/backups"
+BACKUP_DATABASE = "nexus"
+BACKUP_KEEP = 14                        # newest dumps kept on the server
+BACKUP_NAME_PATTERN = r"^nexus_\d{4}-\d{2}-\d{2}\.dump$"   # the ONLY names retention may delete
+BACKUP_DATE_TIMEZONE = "Europe/Tirane"  # the date in the file name is the operator's date
+BACKUP_DUMP_TIMEOUT_SECONDS = 1800
+BACKUP_VERIFY_TIMEOUT_SECONDS = 300
+RESTORE_TEST_DATABASE = "nexus_restoretest"   # created once by the operator, owned by nexus
+RESTORE_TEST_TABLES = ("candles", "state_vectors", "signals", "doctrines", "econ_events", "macro_observations")
+RESTORE_TEST_MAX_SHORTFALL = 0.05       # restored count may be at most 5% below live
+RESTORE_TEST_RESTORE_TIMEOUT_SECONDS = 1800
+RESTORE_TEST_RESULT_FILE = "LAST_RESTORE_TEST"  # inside BACKUP_DIR

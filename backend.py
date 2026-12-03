@@ -70,6 +70,7 @@ import sensors.calendar_agent
 import sensors.fred
 import sensors.news
 import sensors.positioning
+from ops import healthchecks
 from ops.telegram_bot import build_status_text, send_alert
 
 logger = logging.getLogger("backend")
@@ -350,7 +351,11 @@ SUPERVISOR_ROUTINE_PREFIX = "heartbeat:"
 
 # Environment values that must never reach the table (plus the password in
 # DATABASE_URL). Each is replaced by "*" wherever it appears.
-AGENT_LOG_SECRET_NAMES = ("ANTHROPIC_API_KEY", "FRED_API_KEY", "TELEGRAM_BOT_TOKEN", "HMAC_SECRET")
+AGENT_LOG_SECRET_NAMES = (
+    "ANTHROPIC_API_KEY", "FRED_API_KEY", "TELEGRAM_BOT_TOKEN", "HMAC_SECRET",
+    # Task P1b: a Healthchecks.io ping URL is a credential too.
+    "HC_PING_DESK", "HC_PING_BACKUP", "HC_PING_RESTORE",
+)
 
 _API_KEY_PARAM = re.compile(r"(?i)(\bapi_?key=)[^&\s'\"#]+")
 _BOT_SEGMENT = re.compile(r"(/bot)\d+:[A-Za-z0-9_-]+")
@@ -697,6 +702,18 @@ def get_router():
     return _ROUTER
 
 
+def desk_database_answers() -> bool:
+    """True when the database answers SELECT 1 within DESK_PING_DB_TIMEOUT_MS. Never raises."""
+    try:
+        with database.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = %s", (int(config.DESK_PING_DB_TIMEOUT_MS),))
+                cur.execute("SELECT 1")
+                return cur.fetchone() == (1,)
+    except Exception:
+        return False
+
+
 def boot_database() -> List[str]:
     """
     Verify the database is reachable and bring the schema up to date, before
@@ -740,6 +757,8 @@ class Supervisor:
         max_restarts_per_hour: Optional[int] = None,
         heartbeat_telegram_hours: Optional[float] = None,
         ops_heartbeat: bool = False,
+        desk_ping_url: Optional[str] = None,
+        desk_ping_seconds: Optional[float] = None,
     ) -> None:
         """
         `ops_heartbeat` turns on the per-poll ops_heartbeats row and the
@@ -785,6 +804,18 @@ class Supervisor:
         self._last_prune_day: Optional[date] = None
         self._model_silent = False
         self._silence_alert_at: Optional[datetime] = None
+
+        # Desk-alive ping (Task P1b). Off unless a URL is given; main() passes
+        # config.HC_PING_DESK. The URL is never logged.
+        self.desk_ping_url = desk_ping_url or None
+        self.desk_ping_seconds = float(
+            config.DESK_PING_SECONDS if desk_ping_seconds is None else desk_ping_seconds
+        )
+        self._desk_thread: Optional[threading.Thread] = None
+        self._desk_last_attempt: Optional[float] = None
+        self._desk_fail_logged_at: Optional[float] = None
+        self._desk_failing = False
+        self._clock: Callable[[], float] = time.monotonic  # injectable for tests
 
     # -- thread plumbing ---------------------------------------------------
 
@@ -915,7 +946,64 @@ class Supervisor:
         )
         self._maybe_telegram_heartbeat(counts)
         self._start_ops_heartbeat(counts)
+        self._maybe_desk_ping(counts)
         return counts
+
+    # -- desk-alive ping (Task P1b) -------------------------------------------
+
+    def desk_healthy(self, counts: Dict[str, int]) -> bool:
+        """Every agent alive or registered, and none abandoned."""
+        return counts.get("dead", 1) == 0 and not self.given_up
+
+    def _maybe_desk_ping(self, counts: Dict[str, int]) -> None:
+        """
+        At most one ping attempt per desk_ping_seconds, only while healthy. An
+        unhealthy desk stays SILENT, so Healthchecks.io emails the operator when
+        the grace runs out. Fire-and-forget on a daemon thread: neither the
+        database probe nor the HTTP call can delay this loop, and a previous
+        attempt still in flight means this poll's is skipped.
+        """
+        if not self.desk_ping_url or not self.desk_healthy(counts):
+            return
+        try:
+            now = self._clock()
+            if self._desk_last_attempt is not None and now - self._desk_last_attempt < self.desk_ping_seconds:
+                return
+            previous = self._desk_thread
+            if previous is not None and previous.is_alive():
+                return
+            self._desk_last_attempt = now
+            thread = threading.Thread(target=self._desk_ping_once, name="nexus-desk-ping", daemon=True)
+            self._desk_thread = thread
+            thread.start()
+        except Exception:
+            logger.error("desk ping: could not start the ping thread", exc_info=True)
+
+    def wait_desk_ping(self, timeout: float = 15.0) -> None:
+        """Join the in-flight desk ping, if any. For tests."""
+        thread = self._desk_thread
+        if thread is not None:
+            thread.join(timeout=timeout)
+
+    def _desk_ping_once(self) -> Optional[bool]:
+        """One attempt: probe the database, then ping. Returns None when it stayed silent. Never raises."""
+        try:
+            if not desk_database_answers():
+                return None  # silent on purpose; the ops heartbeat logs the database failure
+            ok, how = healthchecks.ping(self.desk_ping_url, timeout=config.HEALTHCHECK_TIMEOUT_SECONDS)
+        except Exception as exc:
+            ok, how = False, type(exc).__name__
+        if ok:
+            if self._desk_failing:
+                logger.info("desk ping: delivered again (%s)", how)
+            self._desk_failing = False
+            return True
+        self._desk_failing = True
+        now = self._clock()
+        if self._desk_fail_logged_at is None or now - self._desk_fail_logged_at >= config.DESK_PING_FAIL_LOG_SECONDS:
+            self._desk_fail_logged_at = now
+            logger.warning("desk ping: not delivered (%s); repeats are logged at most once an hour", how)
+        return False
 
     # -- ops heartbeat (Task O1) ---------------------------------------------
 
@@ -1125,7 +1213,11 @@ def main() -> int:
         # Ring 0 exists before any agent does.
         build_execution_stack()
 
-        supervisor = Supervisor(ops_heartbeat=True)
+        if config.HC_PING_DESK:
+            logger.info("healthchecks: desk-alive ping on (every %ds while healthy)", config.DESK_PING_SECONDS)
+        else:
+            logger.info("healthchecks: HC_PING_DESK not set; no desk-alive ping")
+        supervisor = Supervisor(ops_heartbeat=True, desk_ping_url=config.HC_PING_DESK)
         signal.signal(signal.SIGINT, supervisor.request_stop)
         signal.signal(signal.SIGTERM, supervisor.request_stop)
 

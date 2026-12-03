@@ -28,12 +28,19 @@ import logging
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-# CLI-only: load .env BEFORE `import config` reads the environment (the
-# pattern every NEXUS entry point uses).
+# Started by path (python3 ops/maintenance/<script>.py from the repository root,
+# no PYTHONPATH): put the repository root on sys.path and load its .env without
+# overriding the environment, exactly as ops/deploy/preflight.py does. Must run
+# before `import config` reads the environment. (Task P1b)
 if __name__ == "__main__":
+    from pathlib import Path as _Path
+
+    _REPO_ROOT = _Path(__file__).resolve().parents[2]
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
     from dotenv import load_dotenv
 
-    load_dotenv()
+    load_dotenv(_REPO_ROOT / ".env", override=False)
 
 from psycopg2.extras import execute_batch
 

@@ -1,0 +1,29 @@
+# NEXUS nightly database backup (Task P1b). Started by nexus-backup.timer.
+# Install: docs/ops/RUNBOOK-P1B.md. No secrets here: HC_PING_BACKUP is read
+# from /home/nexus/nexus/.env by the script itself.
+
+[Unit]
+Description=NEXUS nightly pg_dump of database nexus (verified, keep newest 14)
+Documentation=file:///home/nexus/nexus/docs/ops/RUNBOOK-P1B.md
+Wants=postgresql.service
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=nexus
+Group=nexus
+WorkingDirectory=/home/nexus/nexus
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/nexus/venv/bin/python ops/maintenance/backup_db.py
+# pg_dump (30 min cap) + verification (5 min cap) inside the script.
+TimeoutStartSec=45min
+# Never compete with the trading process for CPU or disk.
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nexus-backup

@@ -1,0 +1,14 @@
+# NEXUS restore test: the first Sunday of each month, 03:00 Europe/Tirane
+# (a Sunday that falls on day 1 to 7). Persistent: a missed run happens at the
+# next boot.
+
+[Unit]
+Description=NEXUS restore test, first Sunday of the month at 03:00 Europe/Tirane
+
+[Timer]
+OnCalendar=Sun *-*-01..07 03:00:00 Europe/Tirane
+Persistent=true
+Unit=nexus-restore-test.service
+
+[Install]
+WantedBy=timers.target

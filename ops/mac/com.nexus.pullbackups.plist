@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  NEXUS off-server copy (Task P1b): run ~/nexus_evidence/bin/pull_backups.sh
+  daily at 08:00 local time. Install: docs/ops/RUNBOOK-P1B.md.
+
+  Catching up after sleep: launchd starts a StartCalendarInterval job when the
+  Mac wakes if 08:00 passed while it slept (missed runs are coalesced into one).
+  A Mac that was powered OFF at 08:00 runs it at the next 08:00.
+
+  launchd does not expand "~", so the script path goes through $HOME in a shell.
+  The script lives outside ~/Desktop because launchd agents may not read it.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nexus.pullbackups</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>-c</string>
+        <string>exec "$HOME/nexus_evidence/bin/pull_backups.sh"</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>8</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <!-- The script logs to ~/nexus_evidence/backups/pull.log; this only catches
+         a failure to start the script at all. -->
+    <key>StandardErrorPath</key>
+    <string>/tmp/com.nexus.pullbackups.err</string>
+</dict>
+</plist>

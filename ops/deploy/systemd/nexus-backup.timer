@@ -1,0 +1,14 @@
+# NEXUS nightly backup: 00:30 Europe/Tirane every day (the server clock is UTC;
+# the timezone in OnCalendar keeps it at 00:30 Tirane through DST changes).
+# Persistent: a run missed while the server was down happens at the next boot.
+
+[Unit]
+Description=NEXUS nightly backup at 00:30 Europe/Tirane
+
+[Timer]
+OnCalendar=*-*-* 00:30:00 Europe/Tirane
+Persistent=true
+Unit=nexus-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,29 @@
+# NEXUS monthly restore test (Task P1b). Started by nexus-restore-test.timer.
+# Restores the newest dump into nexus_restoretest (created once by the
+# operator, owned by nexus), checks row counts, empties it again, writes
+# /home/nexus/backups/LAST_RESTORE_TEST and pings HC_PING_RESTORE.
+
+[Unit]
+Description=NEXUS monthly restore test into nexus_restoretest
+Documentation=file:///home/nexus/nexus/docs/ops/RUNBOOK-P1B.md
+Wants=postgresql.service
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=nexus
+Group=nexus
+WorkingDirectory=/home/nexus/nexus
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/nexus/venv/bin/python ops/maintenance/restore_test.py
+# pg_restore is capped at 30 min inside the script.
+TimeoutStartSec=1h
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nexus-restore-test
