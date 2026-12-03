@@ -5,11 +5,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { apiGet } from "@/lib/api";
 import { useNow } from "@/lib/clock";
 import { useData } from "@/lib/data";
-import { ago, fmtDay, fmtDayTime, fmtExact } from "@/lib/format";
+import { ago, fmtDayTime, fmtExact } from "@/lib/format";
 import { sensorLevel } from "@/lib/logic";
 import {
   AGENT_SENSOR,
-  BROKEN_FLOW,
   FLOW,
   LANES,
   LEVEL_SEVERITY,
@@ -37,11 +36,13 @@ import { Details, Empty, Notice } from "./ui";
 
 // Card order inside each lane, chosen so the flow mostly runs left to right
 // and downward. Agents the API knows that are not listed here are appended.
+// Task A: the 11 live agents only. Ring 1 (execution) has none since P1, so its
+// lane is not drawn.
 const LANE_ORDER: Record<Ring, string[]> = {
-  3: ["Price feed", "State vector", "Macro (FRED)", "Positioning (COT)", "Calendar", "News", "Basis", "Other"],
-  2: ["Doctrine", "Analyst", "Validator", "Regime model", "Memory", "Learning loop"],
-  1: ["Pods", "Router", "Position engine", "Paper engine", "Link"],
-  0: ["Kernel", "Stage", "Supervisor", "Telegram"],
+  3: ["Price feed", "State vector", "Macro (FRED)", "Positioning (COT)", "Calendar", "News"],
+  2: ["Doctrine", "Analyst", "Regime model", "Learning loop"],
+  1: [],
+  0: ["Telegram"],
 };
 
 const STATUS_COLOR: Record<CardStatus, string> = {
@@ -202,7 +203,7 @@ function Sparkline({ spark, fromAudit, sensor }: { spark?: Spark; fromAudit: boo
 // --------------------------------------------------------------------------
 
 export default function AgentFlow() {
-  const { agents, state, events, arrivals, perfWeek, socket, serverOffsetMs } = useData();
+  const { agents, state, events, arrivals, socket, serverOffsetMs } = useData();
   // An empty feed before the socket has ever opened is "not loaded", not "nothing".
   const feedLoaded = events.length > 0 || socket === "open";
   const now = useNow();
@@ -222,10 +223,9 @@ export default function AgentFlow() {
       const names = [...LANE_ORDER[ring]];
       for (const a of agents.data?.agents ?? []) if (a.ring === ring && !names.includes(a.agent)) names.push(a.agent);
       return { ring, title, names };
-    });
+    }).filter((lane) => lane.names.length > 0);
   }, [agents.data]);
 
-  const lastClose = perfWeek.shown?.newest_data_at ?? null;
   const card = (name: string, ring: Ring): CardModel => {
     const row: AgentRow | undefined = rows.get(name);
     const event = newestEvent.get(name);
@@ -238,10 +238,6 @@ export default function AgentFlow() {
       : feedLoaded
         ? "No audit records in the feed."
         : "The audit feed has not loaded yet.";
-    if (name === BROKEN_FLOW[0] && lastClose) {
-      // The same fact the Command screen gives for ring 1.
-      last = `${last} The last trade in either book closed on ${fmtDay(lastClose)}.`;
-    }
     let lastTs: string | null = null;
     let lastSource: CardModel["lastSource"] = "none";
     if (row?.last_message && row.last_ts) {
@@ -377,24 +373,6 @@ function edgePath(s: DOMRect, t: DOMRect, origin: DOMRect): { d: string; mid: { 
   return { d: `M${x1},${y1} C${x1 - bend},${y1} ${x2 - bend},${y2} ${x2},${y2}`, mid: { x: x1 - bend * 0.75, y: (y1 + y2) / 2 } };
 }
 
-/**
- * The paper engine's missing link: the first half of the curve it would take
- * to the kernel's mid-height, so it heads for the kernel and stops in the
- * gutter, never touching the card or the router's arrow.
- */
-function brokenPath(s: DOMRect, t: DOMRect, origin: DOMRect): { d: string; end: { x: number; y: number } } {
-  const x1 = s.right - origin.left;
-  const y1 = s.top - origin.top + TITLE_Y;
-  const x2 = t.left - origin.left;
-  const y2 = t.top - origin.top + t.height / 2;
-  const dx = (x2 - x1) / 2;
-  // de Casteljau split of M x1,y1 C x1+dx,y1 x2-dx,y2 x2,y2 at its middle
-  const q1 = { x: x1 + dx / 2, y: y1 };
-  const q2 = { x: (2.5 * x1 + 1.5 * x2) / 4, y: (3 * y1 + y2) / 4 };
-  const end = { x: (x1 + x2) / 2, y: (y1 + y2) / 2 };
-  return { d: `M${x1},${y1} C${q1.x},${q1.y} ${q2.x},${q2.y} ${end.x},${end.y}`, end };
-}
-
 function FlowBoard({
   lanes,
   card,
@@ -438,10 +416,6 @@ function FlowBoard({
       const t = rect(to);
       if (s && t) next.push({ key: `${from}->${to}`, ring: ringOf(from) ?? 3, d: edgePath(s, t, origin).d });
     }
-    const [bf, bt] = BROKEN_FLOW;
-    const s = rect(bf);
-    const t = rect(bt);
-    if (s && t) next.push({ key: `${bf}->${bt}`, ring: 1, broken: true, ...brokenPath(s, t, origin) });
     setEdges(next);
   }, []);
 
@@ -657,12 +631,6 @@ function AgentCard({
       {model.lastSource === "heartbeat" && (
         <span className={`block text-12 ${model.stale ? "text-caution" : "text-ash"}`}>
           {model.stale ? "Older than this sensor's normal cadence." : "From the heartbeat's freshness check."}
-        </span>
-      )}
-      {model.name === BROKEN_FLOW[0] && (
-        <span className="mt-1 block text-14 text-caution">
-          <span aria-hidden>✕ </span>
-          {BROKEN_FLOW[2]}. It fills trades without asking the kernel.
         </span>
       )}
       <Sparkline spark={spark} fromAudit={logMissing} sensor={AGENT_SENSOR[model.name] !== undefined} />

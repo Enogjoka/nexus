@@ -1,0 +1,13 @@
+# NEXUS evening report: 20:00 Europe/Tirane every day, weekends included.
+# Persistent: a run missed while the server was down happens at the next boot.
+
+[Unit]
+Description=NEXUS evening report at 20:00 Europe/Tirane
+
+[Timer]
+OnCalendar=*-*-* 20:00:00 Europe/Tirane
+Persistent=true
+Unit=nexus-evening-report.service
+
+[Install]
+WantedBy=timers.target

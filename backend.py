@@ -310,32 +310,30 @@ def prune_agent_log(cur, now: datetime) -> None:
 # and its children ("pods" covers "pods.s1_fixfade"); the longest match wins.
 # Anything unmatched is AGENT_OTHER.
 AGENT_LOGGER_MAP: Dict[str, str] = {
+    # Task A: every value is one of the 11 live agents (observatory/queries.py
+    # lists exactly these), or "Supervisor". Nothing maps to a retired agent.
     "data.gold_agent": "Price feed",
-    "data.mt5_bridge": "Router",  # the execution bridge the router sends through
     "sensors.fred": "Macro (FRED)",
     "sensors.positioning": "Positioning (COT)",
     "sensors.calendar_agent": "Calendar",
     "sensors.news": "News",
-    "sensors.basis": "Basis",
     "fusion.state_vector": "State vector",
     "fusion.regime": "Regime model",
-    "fusion.rag": "Memory",
+    "fusion.rag": "Learning loop",  # embeds state vectors for the nightly learning job
     "fusion.learning_loop": "Learning loop",
     "ai.analysis": "Analyst",
     "ai.price_resolver": "Analyst",  # runs inside the analyst's cycle
     "ai.doctrine": "Doctrine",
-    "risk.validator": "Validator",
+    "risk.validator": "Analyst",  # runs inside the analyst's cycle
     "risk.sizing": "Analyst",  # runs inside the analyst's cycle
-    "risk.kernel": "Kernel",
-    "risk.stage": "Stage",
-    "exec_.paper_engine": "Paper engine",
-    "exec_.router": "Router",
-    "exec_.position_engine": "Position engine",
-    "exec_.pod_agent": "Pods",
-    "pods": "Pods",
     "ops.telegram_bot": "Telegram",
     "backend": "Supervisor",
-    "link": "Link",
+    # Built once at boot by the supervisor process; the agents that used them
+    # are retired (Task P1). Their log lines are the supervisor's, not an agent's.
+    "risk.stage": "Supervisor",
+    "risk.kernel": "Supervisor",
+    "exec_.router": "Supervisor",
+    "data.mt5_bridge": "Supervisor",
 }
 AGENT_OTHER = "Other"
 
@@ -354,7 +352,7 @@ SUPERVISOR_ROUTINE_PREFIX = "heartbeat:"
 AGENT_LOG_SECRET_NAMES = (
     "ANTHROPIC_API_KEY", "FRED_API_KEY", "TELEGRAM_BOT_TOKEN", "HMAC_SECRET",
     # Task P1b: a Healthchecks.io ping URL is a credential too.
-    "HC_PING_DESK", "HC_PING_BACKUP", "HC_PING_RESTORE",
+    "HC_PING_DESK", "HC_PING_BACKUP", "HC_PING_RESTORE", "HC_PING_REPORT",
 )
 
 _API_KEY_PARAM = re.compile(r"(?i)(\bapi_?key=)[^&\s'\"#]+")
@@ -845,6 +843,8 @@ class Supervisor:
         )
         self._threads[agent.name] = thread
         thread.start()
+        # Task A: one line per (re)start, which nexus-ops deploy lists back.
+        logger.info("agent %s started (%s)", agent.name, agent.kind)
         return thread
 
     def start_all(self) -> None:

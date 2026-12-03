@@ -891,34 +891,51 @@ def _backend_agent_names():
 def test_known_agents_match_the_backend_map():
     backend_names = _backend_agent_names()
     assert "Price feed" in backend_names and "Other" in backend_names  # the parse found the map
-    assert set(queries.KNOWN_AGENTS) == backend_names
-    assert all(ring in (0, 1, 2, 3) for _, ring in queries.AGENTS)
+    # Task A: the agent list is exactly the 11 live agents; the backend also names
+    # the two non-agent log sources (Supervisor, Other) and nothing else.
+    sources = {name for name, _ in queries.LOG_SOURCES}
+    assert sources == {"Supervisor", "Other"}
+    assert set(queries.KNOWN_AGENTS) | sources == backend_names
+    assert len(queries.KNOWN_AGENTS) == 11
+    assert all(ring in (0, 1, 2, 3) for _, ring in queries.AGENTS + queries.LOG_SOURCES)
+
+
+RETIRED_NAMES = {"Basis", "Paper engine", "Router", "Position engine", "Pods", "Link", "Kernel",
+                 "Validator", "Memory", "Stage"}
+
+
+def test_no_retired_agent_is_named_anywhere_in_the_observatory_or_the_map():
+    assert not RETIRED_NAMES & set(queries.AGENT_RING)
+    assert not RETIRED_NAMES & _backend_agent_names()
 
 
 def test_agents_report_status_and_list_silent_agents_as_never_seen(obs_db, seed):
     now = datetime(2001, 5, 6, 12, 0, tzinfo=timezone.utc)  # a clock with no other agent_log rows before it
-    _log(seed, now - timedelta(minutes=10), "Validator", "ERROR", f"{O2B} validator write failed")
-    _log(seed, now - timedelta(minutes=40), "Validator", "INFO", f"{O2B} validator pass")
+    _log(seed, now - timedelta(minutes=10), "Analyst", "ERROR", f"{O2B} validator write failed")
+    _log(seed, now - timedelta(minutes=40), "Analyst", "INFO", f"{O2B} validator pass")
     _log(seed, now - timedelta(minutes=30), "News", "INFO", f"{O2B} fetched 12 articles")
     _log(seed, now - timedelta(hours=3), "Calendar", "INFO", f"{O2B} calendar refreshed")
     _log(seed, now - timedelta(hours=20), "Calendar", "WARNING", f"{O2B} calendar slow")
-    _log(seed, now + timedelta(minutes=5), "Kernel", "INFO", f"{O2B} after the clock: invisible")
+    _log(seed, now + timedelta(minutes=5), "Telegram", "INFO", f"{O2B} after the clock: invisible")
+    # Rows under retired or non-agent names (7-day retention) never reach the list.
+    _log(seed, now - timedelta(minutes=5), "Pods", "INFO", f"{O2B} a retired agent's old row")
+    _log(seed, now - timedelta(minutes=5), "Supervisor", "WARNING", f"{O2B} a supervisor row")
 
     report = queries.agents(obs_db, now)
     by_name = {a["agent"]: a for a in report["agents"]}
-    assert set(queries.KNOWN_AGENTS) <= set(by_name)  # silent agents are listed too
+    assert set(by_name) == set(queries.KNOWN_AGENTS)  # silent agents listed too; nothing else
 
-    assert by_name["Validator"]["status"] == "failing"
-    assert by_name["Validator"]["counts_1h"] == {"ERROR": 1, "INFO": 1}
-    assert by_name["Validator"]["last_message"] == f"{O2B} validator write failed"
+    assert by_name["Analyst"]["status"] == "failing"
+    assert by_name["Analyst"]["counts_1h"] == {"ERROR": 1, "INFO": 1}
+    assert by_name["Analyst"]["last_message"] == f"{O2B} validator write failed"
     assert by_name["News"]["status"] == "active"
     assert by_name["Calendar"]["status"] == "quiet"
     assert by_name["Calendar"]["counts_1h"] == {}
     assert by_name["Calendar"]["counts_24h"] == {"INFO": 1, "WARNING": 1}
     assert by_name["Calendar"]["last_ts"] == (now - timedelta(hours=3)).isoformat()
-    assert by_name["Kernel"]["status"] == "never seen" and by_name["Kernel"]["last_ts"] is None
-    assert by_name["Telegram"]["status"] == "never seen"
-    assert (by_name["Validator"]["ring"], by_name["News"]["ring"], by_name["Kernel"]["ring"]) == (2, 3, 0)
+    assert by_name["Telegram"]["status"] == "never seen" and by_name["Telegram"]["last_ts"] is None
+    assert by_name["Doctrine"]["status"] == "never seen"
+    assert (by_name["Analyst"]["ring"], by_name["News"]["ring"], by_name["Telegram"]["ring"]) == (2, 3, 0)
 
 
 def test_agent_log_pages_newest_first(obs_db, seed):
@@ -1009,11 +1026,11 @@ def test_every_protected_route_needs_the_token_and_rejects_writes():
     app = _offline_app()
     client = TestClient(app)
     paths = sorted(
-        route.path.replace("{signal_id}", "1").replace("{agent}", "Kernel")
+        route.path.replace("{signal_id}", "1").replace("{agent}", "Telegram")
         for router in app.state.api_routers
         for route in router.routes
     )
-    assert {"/api/v1/agents", "/api/v1/agents/Kernel/log", "/api/v1/activity"} <= set(paths)
+    assert {"/api/v1/agents", "/api/v1/agents/Telegram/log", "/api/v1/activity"} <= set(paths)
     assert len(paths) == 11
     for path in paths:
         assert client.get(path).status_code == 401, path
@@ -1029,7 +1046,7 @@ def test_agent_log_rows_become_feed_events(obs_db, seed):
     t0 = datetime(2001, 8, 1, tzinfo=timezone.utc)
     news = _log(seed, t0, "News", "INFO", f"{O2B} fetched 12 articles", logger_name="sensors.news", thread="nexus-news")
     _log(seed, t0, "Supervisor", "INFO", f"heartbeat: alive=10 registered=6 dead=0 (of 16 agents) {O2B}", logger_name="backend")
-    kernel = _log(seed, t0, "Kernel", "ERROR", f"{O2B} DENY: kill file present", logger_name="risk.kernel")
+    kernel = _log(seed, t0, "Supervisor", "ERROR", f"{O2B} DENY: kill file present", logger_name="risk.kernel")
     other = _log(seed, t0, "Other", "WARNING", f"{O2B} yfinance: no data", logger_name="yfinance")
     hb_warning = _log(seed, t0, "Supervisor", "WARNING", f"heartbeat: build_status_text failed {O2B}", logger_name="backend")
 
@@ -1042,7 +1059,7 @@ def test_agent_log_rows_become_feed_events(obs_db, seed):
     assert (first["agent"], first["ring"], first["severity"], first["event_type"]) == ("News", 3, "info", "log_info")
     assert first["summary"] == f"{O2B} fetched 12 articles"
     assert first["payload"] == {"table": "agent_log", "row_id": news, "logger": "sensors.news", "level": "INFO", "thread": "nexus-news"}
-    assert (deny["agent"], deny["ring"], deny["severity"]) == ("Kernel", 0, "error")
+    assert (deny["agent"], deny["ring"], deny["severity"]) == ("Supervisor", 0, "error")
     assert (noise["agent"], noise["ring"], noise["severity"]) == ("Other", 3, "warn")
     assert projector.watermarks["agent_log"] == hb_warning
 
@@ -1051,8 +1068,8 @@ def test_agent_log_queries_are_bounded_selects(obs_db):
     db = RecordingDB(obs_db)
     now = datetime.now(timezone.utc)
     queries.agents(db, now)
-    queries.agent_log(db, now, "Kernel", 10)
-    queries.agent_log(db, now, "Kernel", 10, before_id=5)
+    queries.agent_log(db, now, "Telegram", 10)
+    queries.agent_log(db, now, "Telegram", 10, before_id=5)
     queries.agent_log(db, now, f"{O2B} nobody", 10)  # exercises the existence check
     queries.activity(db, now, agent="News", level="WARNING", q="x", since=now - timedelta(hours=1), before_id=9, limit=5)
     assert db.statements
@@ -1071,7 +1088,7 @@ def test_a_database_without_agent_log_reports_it_missing():
     assert {a["status"] for a in report["agents"]} == {"never seen"}
     assert "migration 018" in report["missing"]
     assert queries.activity(NoAgentLog(), now)["rows"] is None
-    assert queries.agent_log(NoAgentLog(), now, "Kernel", 10)["rows"] is None
+    assert queries.agent_log(NoAgentLog(), now, "Telegram", 10)["rows"] is None
     assert queries.agent_log(NoAgentLog(), now, "Nobody", 10) is None
 
 

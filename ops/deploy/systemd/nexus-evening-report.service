@@ -1,0 +1,26 @@
+# NEXUS evening system report (Task A, P1c). Started by nexus-evening-report.timer.
+# One Telegram message (RED lines first) and /home/nexus/reports/YYYY-MM-DD.json;
+# pings HC_PING_REPORT. Read-only towards the database. No secrets here.
+
+[Unit]
+Description=NEXUS evening system report (Telegram + JSON)
+Documentation=file:///home/nexus/nexus/docs/ops/OPERATOR-SETUP.md
+Wants=postgresql.service network-online.target
+After=postgresql.service network-online.target
+
+[Service]
+Type=oneshot
+User=nexus
+Group=nexus
+WorkingDirectory=/home/nexus/nexus
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/nexus/venv/bin/python ops/reports/evening_report.py
+TimeoutStartSec=5min
+Nice=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nexus-evening-report

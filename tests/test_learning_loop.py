@@ -82,9 +82,17 @@ def fetch_on(conn, sql, params=None):
 
 @pytest.fixture(autouse=True)
 def _cleanup():
+    # Task A (F-38): the analysis cycles below run at 2099-06-01 08:00 under the
+    # real symbol, so their validator_log rows are not TST_LL-marked. Remember
+    # the newest id before the test and delete exactly the 2099 rows above it:
+    # this test's own rows, nothing older.
+    before_id = None
+    if config.DATABASE_URL:
+        before_id = database.fetch("SELECT coalesce(max(id), 0) FROM validator_log")[0][0]
     yield
     if not config.DATABASE_URL:
         return
+    database.execute("DELETE FROM validator_log WHERE id > %s AND ts >= %s", (before_id, _CUTOFF))
     database.execute("DELETE FROM dim_rankings WHERE computed_at >= %s", (_CUTOFF,))
     # Task 23: nightly_job now writes pod_stats too, so the pre-existing tests
     # that run it through a COMMITTING connection leak year-2099 rows unless

@@ -370,3 +370,18 @@ def test_state_vector_persists_a_none_comex_coverage_as_null():
 
     assert captured["row"][0] is None
     assert captured["row"][1] == 124831
+
+
+# ---------------------------------------------------------------------------
+# Task A: the Observatory lists exactly the 11 live agents
+# ---------------------------------------------------------------------------
+
+
+def test_observatory_agent_list_is_the_live_registry():
+    from observatory import queries
+
+    shown = {backend.agent_for_logger(agent.target.__module__) for agent in backend.AGENTS}
+    assert len(backend.AGENTS) == 11 and len(shown) == 11  # one display name per live agent
+    assert shown == set(queries.KNOWN_AGENTS)
+    retired_names = {"Basis", "Paper engine", "Router", "Position engine", "Pods", "Link", "Kernel"}
+    assert not retired_names & (set(backend.AGENT_LOGGER_MAP.values()) | set(queries.AGENT_RING))

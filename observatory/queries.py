@@ -565,35 +565,30 @@ def heartbeats(db: ReadOnlyDB, now: datetime, minutes: int) -> Dict[str, Any]:
 # agents and their action log (Task O2b)
 # ==========================================================================
 
-# Every agent name the trading process writes into agent_log, with its ring.
-# It mirrors backend.AGENT_LOGGER_MAP, which the observatory must not import;
-# tests/test_observatory.py checks that the two lists match.
+# The Observatory's agent list: the 11 live agents of backend.AGENTS (Task A),
+# each with its ring. backend.AGENT_LOGGER_MAP names exactly these, plus the
+# two log sources below; tests/test_observatory.py checks that they match.
 AGENTS: List[Tuple[str, int]] = [
     ("Price feed", 3),
     ("Macro (FRED)", 3),
     ("Positioning (COT)", 3),
     ("Calendar", 3),
     ("News", 3),
-    ("Basis", 3),
     ("State vector", 3),
     ("Analyst", 2),
     ("Doctrine", 2),
-    ("Validator", 2),
     ("Regime model", 2),
-    ("Memory", 2),
     ("Learning loop", 2),
-    ("Paper engine", 1),
-    ("Router", 1),
-    ("Position engine", 1),
-    ("Pods", 1),
-    ("Link", 1),
-    ("Kernel", 0),
-    ("Stage", 0),
-    ("Supervisor", 0),
     ("Telegram", 0),
+]
+# Log sources that are not agents: the supervisor process (and what it builds at
+# boot) and anything unmapped. Their rows stay in agent_log and in the event
+# feed; they are not on the agent list.
+LOG_SOURCES: List[Tuple[str, int]] = [
+    ("Supervisor", 0),
     ("Other", 3),
 ]
-AGENT_RING: Dict[str, int] = dict(AGENTS)
+AGENT_RING: Dict[str, int] = dict(AGENTS + LOG_SOURCES)
 KNOWN_AGENTS: List[str] = [name for name, _ in AGENTS]
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 FAILING_LEVELS = ("ERROR", "CRITICAL")
@@ -639,10 +634,10 @@ def agents(db: ReadOnlyDB, now: datetime) -> Dict[str, Any]:
         "FROM agent_log WHERE ts > %s AND ts <= %s GROUP BY agent, level LIMIT 2000",
         (now - ACTIVE_WINDOW, now - DAY_WINDOW, now),
     )
+    # Exactly the live agents. Rows under any other name (the supervisor, the
+    # "Other" bucket, or an agent retired in Task P1 within the 7-day retention)
+    # are not agents and stay off this list.
     names = list(KNOWN_AGENTS)
-    for row in counted:  # an agent the backend names that this list does not know yet
-        if row["agent"] not in AGENT_RING and row["agent"] not in names:
-            names.append(row["agent"])
 
     # One index lookup per agent (agent, ts DESC) instead of scanning the table.
     last = {

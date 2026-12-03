@@ -59,14 +59,18 @@ export function severityWords(severity: Severity): string | null {
 
 // The projector names audit-table events with short ids; agent_log rows use
 // the backend's display names. Both resolve to one display name here.
+// Task A: only the 11 live agents have cards. The validator runs inside the
+// analyst's cycle; the stage, kernel, router and paper-engine audit tables are
+// written by the process the supervisor boots (their agents are retired), so
+// their events belong to the Supervisor, which has no card.
 export const EVENT_AGENT_NAME: Record<string, string> = {
-  validator: "Validator",
+  validator: "Analyst",
   analysis: "Analyst",
   doctrine: "Doctrine",
-  paper_engine: "Paper engine",
-  router: "Router",
-  kernel: "Kernel",
-  stage: "Stage",
+  paper_engine: "Supervisor",
+  router: "Supervisor",
+  kernel: "Supervisor",
+  stage: "Supervisor",
   commands: "Telegram",
   supervisor: "Supervisor",
 };
@@ -99,27 +103,19 @@ export const SENSOR_NOUN: Record<string, string> = {
   news_articles: "newest article",
 };
 
-// The real decision flow, as [from, to]. The paper engine's link to the kernel
-// does not exist (it fills swing signals without asking the kernel) and is
-// drawn broken.
+// The real decision flow among the live agents, as [from, to]. Task P1 retired
+// the execution path (pods, router, position engine, paper engine), so the flow
+// ends at the analyst.
 export const FLOW: [string, string][] = [
   ["Price feed", "Doctrine"],
   ["State vector", "Doctrine"],
   ["Price feed", "Analyst"],
   ["Doctrine", "Analyst"],
-  ["Analyst", "Validator"],
-  ["Validator", "Paper engine"],
-  ["Doctrine", "Pods"],
-  ["Pods", "Router"],
-  ["Router", "Kernel"],
-  ["Position engine", "Router"],
 ];
-export const BROKEN_FLOW: [string, string, string] = ["Paper engine", "Kernel", "Bypasses the kernel"];
 
 /**
  * The connector a live event travels along: into the agent that acted, or out
- * of it when nothing flows in (the price feed, the state vector, the position
- * engine). Agents on no connector light their own card instead.
+ * of it when nothing flows in (the price feed, the state vector). Agents on no connector light their own card instead.
  */
 export function flowEdge(agent: string): [string, string] | null {
   const name = displayAgent(agent);

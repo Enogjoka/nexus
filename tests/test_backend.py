@@ -935,7 +935,7 @@ def test_exceptions_store_type_and_message_only():
 
     handler.handle(record)
     (row,) = _drain(handler)
-    assert row[1:4] == ("Kernel", "risk.kernel", "ERROR")
+    assert row[1:4] == ("Supervisor", "risk.kernel", "ERROR")  # Task A: no retired name
     assert row[4] == f"{MARK} kernel check failed | ValueError: bad value *"
     assert "Traceback" not in row[4] and 'File "' not in row[4]
 
@@ -1039,35 +1039,35 @@ def test_the_writer_thread_never_logs_itself():
     "logger_name, agent",
     [
         ("data.gold_agent", "Price feed"),
-        ("data.mt5_bridge", "Router"),
+        ("data.mt5_bridge", "Supervisor"),  # Task A: built at boot; its agents are retired
         ("sensors.fred", "Macro (FRED)"),
         ("sensors.positioning", "Positioning (COT)"),
         ("sensors.calendar_agent", "Calendar"),
         ("sensors.news", "News"),
-        ("sensors.basis", "Basis"),
+        ("sensors.basis", "Other"),  # Task P1: retired, unmapped
         ("fusion.state_vector", "State vector"),
         ("fusion.regime", "Regime model"),
-        ("fusion.rag", "Memory"),
+        ("fusion.rag", "Learning loop"),
         ("fusion.learning_loop", "Learning loop"),
         ("ai.analysis", "Analyst"),
         ("ai.price_resolver", "Analyst"),
         ("ai.doctrine", "Doctrine"),
-        ("risk.validator", "Validator"),
+        ("risk.validator", "Analyst"),
         ("risk.sizing", "Analyst"),
-        ("risk.kernel", "Kernel"),
-        ("risk.stage", "Stage"),
-        ("exec_.paper_engine", "Paper engine"),
-        ("exec_.router", "Router"),
-        ("exec_.position_engine", "Position engine"),
-        ("exec_.pod_agent", "Pods"),
-        ("pods.base", "Pods"),
-        ("pods.s1_fixfade", "Pods"),
-        ("pods.s4_newsburst", "Pods"),
-        ("pods.vwap", "Pods"),
+        ("risk.kernel", "Supervisor"),
+        ("risk.stage", "Supervisor"),
+        ("exec_.paper_engine", "Other"),
+        ("exec_.router", "Supervisor"),
+        ("exec_.position_engine", "Other"),
+        ("exec_.pod_agent", "Other"),
+        ("pods.base", "Other"),
+        ("pods.s1_fixfade", "Other"),
+        ("pods.s4_newsburst", "Other"),
+        ("pods.vwap", "Other"),
         ("ops.telegram_bot", "Telegram"),
         ("backend", "Supervisor"),
-        ("link.channel", "Link"),
-        ("link.messages", "Link"),
+        ("link.channel", "Other"),
+        ("link.messages", "Other"),
         ("core.state", "Other"),
         ("ops.promotion", "Other"),
         ("yfinance", "Other"),
@@ -1090,6 +1090,21 @@ def test_every_agent_module_in_the_repo_has_a_named_agent():
         "ops.maintenance.archive_test_residue",  # Task P1: operator CLI, never runs in the backend
         "ops.maintenance.backup_db",  # Task P1b: systemd job, never runs in the backend
         "ops.maintenance.restore_test",  # Task P1b: systemd job, never runs in the backend
+        "ops.reports.evening_report",  # Task A: systemd job, never runs in the backend
+        # Task P1: retired agents' modules. Not imported by the backend; if one
+        # ever logged, it would land in "Other", never under a retired name.
+        "sensors.basis",
+        "exec_.paper_engine",
+        "exec_.position_engine",
+        "exec_.pod_agent",
+        "pods.base",
+        "pods.s1_fixfade",
+        "pods.s2_vwapsnap",
+        "pods.s3_basis",
+        "pods.s4_newsburst",
+        "pods.vwap",
+        "link.channel",
+        "link.messages",
     }
     unmapped = []
     for path in sorted(repo.rglob("*.py")):

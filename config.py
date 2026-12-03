@@ -584,7 +584,7 @@ PREFLIGHT_REQUIRED_ENV = [
 PREFLIGHT_OPTIONAL_ENV = ["OPENAI_API_KEY", "GEMINI_API_KEY", "FINNHUB_API_KEY"]
 # Task P1b: Healthchecks.io ping URLs. Optional: a missing key means no ping.
 # Preflight prints each as SET or not set, never a value.
-HEALTHCHECK_ENV = ["HC_PING_DESK", "HC_PING_BACKUP", "HC_PING_RESTORE"]
+HEALTHCHECK_ENV = ["HC_PING_DESK", "HC_PING_BACKUP", "HC_PING_RESTORE", "HC_PING_REPORT"]
 # The only stage a migration may land at. Promotion is a separate, earned act.
 PREFLIGHT_REQUIRED_STAGE = "PAPER"
 
@@ -603,6 +603,7 @@ HMAC_SECRET = os.environ.get("HMAC_SECRET")
 HC_PING_DESK = os.environ.get("HC_PING_DESK")
 HC_PING_BACKUP = os.environ.get("HC_PING_BACKUP")
 HC_PING_RESTORE = os.environ.get("HC_PING_RESTORE")
+HC_PING_REPORT = os.environ.get("HC_PING_REPORT")
 
 # OPS (Task P1b) — backups, the monthly restore test and the outside alarm.
 HEALTHCHECK_TIMEOUT_SECONDS = 10        # every Healthchecks.io ping
@@ -621,3 +622,29 @@ RESTORE_TEST_TABLES = ("candles", "state_vectors", "signals", "doctrines", "econ
 RESTORE_TEST_MAX_SHORTFALL = 0.05       # restored count may be at most 5% below live
 RESTORE_TEST_RESTORE_TIMEOUT_SECONDS = 1800
 RESTORE_TEST_RESULT_FILE = "LAST_RESTORE_TEST"  # inside BACKUP_DIR
+
+# EVENING SYSTEM REPORT (Task A, P1c: ops/reports/evening_report.py) — 20:00
+# Europe/Tirane daily. Every threshold below decides GREEN or RED for one line.
+REPORT_DIR = "/home/nexus/reports"
+REPORT_TIMEZONE = "Europe/Tirane"            # "today" is the operator's calendar day
+REPORT_EXPECTED_AGENTS = 11                  # len(backend.AGENTS); a test keeps them equal
+REPORT_HEARTBEAT_MAX_AGE_S = 300             # newest ops_heartbeats row
+REPORT_ERRORS_MIN = 5                        # an agent's errors today are RED only at or above this...
+REPORT_ERRORS_FACTOR = 2.0                   # ...and above this multiple of its 7-day daily average
+REPORT_CANDLE_MAX_AGE_H = {"1h": 2.0, "4h": 9.0, "1d": 50.0}
+# Gold's weekly close and reopen, in New York time (never a UTC hour).
+REPORT_MARKET_TZ = "America/New_York"
+REPORT_MARKET_CLOSE = (4, 17)                # Friday 17:00 New York
+REPORT_MARKET_OPEN = (6, 18)                 # Sunday 18:00 New York
+# Newest successful poll, from ops_heartbeats.sensors (seconds -> hours here).
+REPORT_SENSOR_MAX_AGE_H = {"macro_observations": 3.0, "cot_reports": 8 * 24.0,
+                           "econ_events": 9.0, "news_articles": 1.0}
+REPORT_BACKUP_MAX_AGE_H = 26.0
+REPORT_RESTORE_MAX_AGE_DAYS = 35
+REPORT_DISK_RED_PCT = 90.0
+REPORT_MEM_AVAILABLE_RED_PCT = 10.0
+REPORT_SWAP_RED_PCT = 50.0
+REPORT_LOAD_RED_PER_CPU = 2.0
+OBSERVATORY_HEALTH_URL = "http://100.73.239.74:8787/api/v1/health"
+REPORT_HTTP_TIMEOUT_SECONDS = 5
+REPORT_DB_TIMEOUT_MS = 15000

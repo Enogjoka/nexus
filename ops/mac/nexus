@@ -1,0 +1,106 @@
+#!/bin/bash
+# nexus — run NEXUS ops jobs on the server from the iMac (Task A).
+# Installed to ~/nexus_evidence/bin/nexus (on PATH through ~/.zshrc).
+#
+#   nexus status
+#   nexus logs [N] [unit]          N up to 2000; unit: nexus, nexus-observatory, nexus-backup,
+#                                  nexus-restore-test, nexus-evening-report
+#   nexus deploy [--force]
+#   nexus backup-now | restore-test | report-now
+#   nexus set-env KEY              asks for the value without showing it
+#
+# Every command goes over SSH to the host alias "nexus-ops" (~/.ssh/config):
+# root's restricted key, whose forced command on the server is
+# /usr/local/sbin/nexus-ops. Nothing else can run through it.
+# set-env sends the value on stdin, never on a command line. HC_PING_OFFSITE
+# belongs to this iMac and is written to ~/.nexus_backup.env instead.
+
+set -u
+set -o pipefail
+
+HOST=nexus-ops
+SSH=(ssh -T "$HOST")
+OFFSITE_ENV="$HOME/.nexus_backup.env"
+SERVER_KEYS=(HC_PING_DESK HC_PING_BACKUP HC_PING_RESTORE HC_PING_REPORT TWELVE_DATA_API_KEY)
+
+usage() {
+    cat >&2 <<'EOF'
+usage:
+  nexus status
+  nexus logs [N] [unit]
+  nexus deploy [--force]
+  nexus backup-now
+  nexus restore-test
+  nexus report-now
+  nexus set-env KEY      (HC_PING_DESK, HC_PING_BACKUP, HC_PING_RESTORE, HC_PING_REPORT,
+                          TWELVE_DATA_API_KEY, or HC_PING_OFFSITE for this iMac)
+EOF
+    exit 2
+}
+
+in_list() {
+    local needle=$1 item
+    shift
+    for item in "$@"; do [ "$item" = "$needle" ] && return 0; done
+    return 1
+}
+
+read_secret() {  # prompt on stderr, read one line without echo
+    local prompt=$1 value=""
+    printf '%s' "$prompt" >&2
+    if [ -t 0 ]; then
+        IFS= read -rs value || true
+        printf '\n' >&2
+    else
+        IFS= read -r value || true
+    fi
+    printf '%s' "$value"
+}
+
+set_offsite() {
+    local value=$1 tmp
+    umask 077
+    tmp=$(mktemp "$OFFSITE_ENV.XXXXXX") || exit 1
+    if [ -f "$OFFSITE_ENV" ]; then grep -v '^HC_PING_OFFSITE=' "$OFFSITE_ENV" > "$tmp" || true; fi
+    printf 'HC_PING_OFFSITE=%s\n' "$value" >> "$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$OFFSITE_ENV"
+    echo "set HC_PING_OFFSITE in $OFFSITE_ENV (value not shown). The 08:00 pull reads it."
+}
+
+[ $# -ge 1 ] || usage
+cmd=$1
+shift
+
+case $cmd in
+    status | backup-now | restore-test | report-now)
+        [ $# -eq 0 ] || usage
+        exec "${SSH[@]}" "$cmd" ;;
+    logs)
+        [ $# -le 2 ] || usage
+        for arg in "$@"; do [[ $arg =~ ^[A-Za-z0-9.-]+$ ]] || usage; done
+        exec "${SSH[@]}" "logs${1:+ $1}${2:+ $2}" ;;
+    deploy)
+        if [ $# -eq 0 ]; then exec "${SSH[@]}" deploy; fi
+        [ $# -eq 1 ] && [ "$1" = "--force" ] || usage
+        exec "${SSH[@]}" "deploy --force" ;;
+    set-env)
+        [ $# -eq 1 ] || usage
+        key=$1
+        if [ "$key" = HC_PING_OFFSITE ]; then
+            value=$(read_secret "Paste the $key link, then Enter (nothing is shown): ")
+            [ -n "$value" ] || { echo "nothing entered; unchanged" >&2; exit 1; }
+            set_offsite "$value"
+            exit 0
+        fi
+        in_list "$key" "${SERVER_KEYS[@]}" || { echo "unknown key: $key" >&2; usage; }
+        value=$(read_secret "Paste the $key value, then Enter (nothing is shown): ")
+        [ -n "$value" ] || { echo "nothing entered; unchanged" >&2; exit 1; }
+        printf '%s\n' "$value" | "${SSH[@]}" "set-env $key"
+        exit $? ;;
+    -h | --help | help)
+        usage ;;
+    *)
+        echo "unknown command: $cmd" >&2
+        usage ;;
+esac

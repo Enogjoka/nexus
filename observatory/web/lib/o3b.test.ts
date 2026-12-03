@@ -282,9 +282,11 @@ describe("critique fixes: plain words everywhere", () => {
 // --------------------------------------------------------------------------
 describe("the flow and severity cues", () => {
   it("moves along the inbound connector, else the outbound one, else nowhere", () => {
-    expect(flowEdge("Router")).toEqual(["Pods", "Router"]);
+    expect(flowEdge("Analyst")).toEqual(["Price feed", "Analyst"]);
     expect(flowEdge("Price feed")).toEqual(["Price feed", "Doctrine"]);
-    expect(flowEdge("Position engine")).toEqual(["Position engine", "Router"]);
+    expect(flowEdge("validator")).toEqual(["Price feed", "Analyst"]); // runs inside the analyst's cycle
+    expect(flowEdge("router")).toBeNull(); // Task A: retired paths belong to the Supervisor, which has no card
+    expect(flowEdge("kernel")).toBeNull();
     expect(flowEdge("Telegram")).toBeNull();
   });
 

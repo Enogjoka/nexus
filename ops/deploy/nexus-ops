@@ -1,0 +1,376 @@
+#!/bin/bash
+# nexus-ops — the restricted remote control for the NEXUS server (Task A).
+#
+# Installed by ops/deploy/install_ops_access.sh as /usr/local/sbin/nexus-ops
+# (root:root 755) and used ONLY as the forced command of one SSH key in
+# /root/.ssh/authorized_keys:
+#     restrict,command="/usr/local/sbin/nexus-ops" ssh-ed25519 AAAA... nexus-ops
+# The client's command line arrives in SSH_ORIGINAL_COMMAND and is parsed here
+# as data. It is never evaluated by a shell.
+#
+#   status                     services, timers, commits, machine, backups, keys
+#   logs [N] [unit]            last N journal lines (default 200, max 2000)
+#   deploy [--force]           fetch + fast-forward, migrate, preflight, restart, verify
+#   backup-now | restore-test | report-now     run that job once, print its result
+#   set-env KEY                read ONE value from stdin into /home/nexus/nexus/.env
+#
+# Anything else: one REFUSED line, exit 2. Every call is logged to
+# /var/log/nexus-ops.log (action, time, exit code; never stdin, never a value).
+#
+# ROOT NEVER EXECUTES A FILE THE nexus USER CAN WRITE. Everything this script
+# does as root is in this installed copy. Repository code (git, the venv
+# python, preflight, migrations) runs only as nexus or as observatory, through
+# su with fixed command strings. The Observatory checkout is updated by
+# piping a git bundle from nexus straight into the observatory user, so root
+# never runs git in either checkout. To upgrade this script, re-run the
+# installer (operator), never `deploy`.
+
+set -u
+set -o pipefail
+umask 077
+
+# ---- fixed configuration (the tests rewrite only this block) ---------------
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PREFIX=""
+NEXUS_HOME="$PREFIX/home/nexus"
+REPO="$NEXUS_HOME/nexus"
+VENV_PY="$NEXUS_HOME/venv/bin/python"
+OBS_HOME="$PREFIX/home/observatory"
+OBS_REPO="$OBS_HOME/nexus"
+BACKUP_DIR="$NEXUS_HOME/backups"
+TICKETS_LIVE="$NEXUS_HOME/ops/TICKETS_LIVE"
+LOG_FILE="$PREFIX/var/log/nexus-ops.log"
+REBOOT_FLAG="$PREFIX/var/run/reboot-required"
+DEPLOY_WAIT_SECONDS=60
+# ---- end of configuration ---------------------------------------------------
+export PATH
+
+SERVICES=(nexus.service nexus-observatory.service)
+TIMERS=(nexus-backup.timer nexus-restore-test.timer nexus-evening-report.timer)
+LOG_UNITS=(nexus.service nexus-observatory.service nexus-backup.service
+           nexus-restore-test.service nexus-evening-report.service)
+SET_ENV_KEYS=(HC_PING_DESK HC_PING_BACKUP HC_PING_RESTORE HC_PING_REPORT TWELVE_DATA_API_KEY)
+HC_KEYS=(HC_PING_DESK HC_PING_BACKUP HC_PING_RESTORE HC_PING_REPORT)
+LOCK_TZ=Europe/Tirane
+LOCK_FROM=1400   # weekdays, Europe/Tirane, from 14:00 ...
+LOCK_UNTIL=2000  # ... until 20:00
+
+ACTION="none"
+LOG_EXTRA=""
+
+log_call() {
+    local code=$1
+    # 2>/dev/null first: a failing >> must not print anything after the one REFUSED line.
+    printf '%s action=%s%s exit=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$ACTION" "$LOG_EXTRA" "$code" \
+        2>/dev/null >> "$LOG_FILE" || true
+}
+trap 'log_call $?' EXIT
+
+refuse() {
+    echo "REFUSED: $*" >&2
+    exit 2
+}
+
+in_list() {
+    local needle=$1
+    shift
+    local item
+    for item in "$@"; do
+        [ "$item" = "$needle" ] && return 0
+    done
+    return 1
+}
+
+as_nexus() { su -s /bin/bash nexus -c "$1"; }
+as_observatory() { su -s /bin/bash observatory -c "$1"; }
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+
+file_age() {  # seconds since a file's mtime
+    local now mtime
+    now=$(date +%s)
+    mtime=$(date -r "$1" +%s) || return 1
+    echo $((now - mtime))
+}
+
+human_age() {
+    local s=$1
+    if [ "$s" -lt 7200 ]; then echo "$((s / 60)) min"
+    elif [ "$s" -lt 259200 ]; then echo "$((s / 3600)) h"
+    else echo "$((s / 86400)) days"; fi
+}
+
+newest_dump() {
+    ls -1 "$BACKUP_DIR" 2>/dev/null | grep -E '^nexus_[0-9]{4}-[0-9]{2}-[0-9]{2}[.]dump$' | sort | tail -n 1
+}
+
+do_status() {
+    echo "NEXUS status, $(TZ=$LOCK_TZ date '+%a %d %b %Y %H:%M') Europe/Tirane"
+    echo
+    echo "services:"
+    local unit state since
+    for unit in "${SERVICES[@]}"; do
+        state=$(systemctl is-active "$unit" 2>/dev/null)
+        since=$(systemctl show -p ActiveEnterTimestamp --value "$unit" 2>/dev/null)
+        printf '  %-28s %s%s\n' "$unit" "${state:-unknown}" "${since:+ (since $since)}"
+    done
+    echo
+    echo "timers:"
+    systemctl list-timers --all --no-pager "${TIMERS[@]}" 2>/dev/null | sed 's/^/  /'
+    echo
+    echo "deployed commit:"
+    printf '  %-26s %s\n' "$REPO" "$(as_nexus "git -C '$REPO' log -1 --format='%h %s'" 2>/dev/null || echo unavailable)"
+    printf '  %-26s %s\n' "$OBS_REPO" "$(as_observatory "git -C '$OBS_REPO' log -1 --format='%h %s'" 2>/dev/null || echo unavailable)"
+    echo
+    echo "machine:"
+    df -h / /home 2>/dev/null | sed 's/^/  /'
+    free -m 2>/dev/null | sed 's/^/  /'
+    echo "  $(uptime)"
+    if [ -e "$REBOOT_FLAG" ]; then
+        echo "  reboot required: YES ($(tr '\n' ' ' < "$REBOOT_FLAG.pkgs" 2>/dev/null | head -c 200))"
+    else
+        echo "  reboot required: no"
+    fi
+    echo
+    echo "backups:"
+    local dump age
+    dump=$(newest_dump)
+    if [ -n "$dump" ] && age=$(file_age "$BACKUP_DIR/$dump"); then
+        echo "  last backup: $dump, $(human_age "$age") old"
+    else
+        echo "  last backup: none"
+    fi
+    if [ -f "$BACKUP_DIR/LAST_RESTORE_TEST" ]; then
+        echo "  last restore test: $(head -n 1 "$BACKUP_DIR/LAST_RESTORE_TEST" | cut -c1-300)"
+    else
+        echo "  last restore test: none yet"
+    fi
+    echo
+    local key line=""
+    for key in "${HC_KEYS[@]}"; do
+        if grep -qE "^${key}=.+" "$REPO/.env" 2>/dev/null; then line="$line $key SET,"; else line="$line $key not set,"; fi
+    done
+    echo "healthchecks keys:${line%,}"
+    if [ -e "$TICKETS_LIVE" ]; then
+        echo "deploy lock: ON (tickets live; deploys refused on weekdays 14:00 to 20:00 Europe/Tirane)"
+    else
+        echo "deploy lock: off"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# logs
+# ---------------------------------------------------------------------------
+
+do_logs() {
+    local n=200 unit=nexus.service arg seen_n=0 seen_unit=0
+    for arg in "$@"; do
+        if [[ $arg =~ ^[0-9]{1,5}$ ]] && [ $seen_n -eq 0 ]; then
+            n=$((10#$arg)); seen_n=1
+        elif [ $seen_unit -eq 0 ]; then
+            [[ $arg == *.service ]] || arg="$arg.service"
+            in_list "$arg" "${LOG_UNITS[@]}" || refuse "logs: unknown unit (allowed: ${LOG_UNITS[*]})"
+            unit=$arg; seen_unit=1
+        else
+            refuse "logs takes at most a line count and a unit"
+        fi
+    done
+    { [ "$n" -ge 1 ] && [ "$n" -le 2000 ]; } || refuse "logs: N must be 1 to 2000"
+    LOG_EXTRA=" n=$n unit=$unit"
+    journalctl -u "$unit" -n "$n" --no-pager -o short-iso
+}
+
+# ---------------------------------------------------------------------------
+# deploy
+# ---------------------------------------------------------------------------
+
+deploy_failed() {
+    echo "DEPLOY FAILED $1"
+    exit 1
+}
+
+ticket_window_open() {  # true when deploys must be refused (without --force)
+    [ -e "$TICKETS_LIVE" ] || return 1
+    local now day hhmm
+    now=$(TZ=$LOCK_TZ date '+%u %H%M')
+    day=${now% *}
+    hhmm=${now#* }
+    [ "$day" -le 5 ] && [ "$((10#$hhmm))" -ge $LOCK_FROM ] && [ "$((10#$hhmm))" -lt $LOCK_UNTIL ]
+}
+
+do_deploy() {
+    local force=0 arg
+    for arg in "$@"; do
+        [ "$arg" = "--force" ] || refuse "deploy takes only --force"
+        force=1
+    done
+    if ticket_window_open; then
+        if [ $force -eq 0 ]; then
+            LOG_EXTRA=" lock=refused"
+            refuse "tickets are live: deploys are locked on weekdays 14:00 to 20:00 Europe/Tirane (use deploy --force)"
+        fi
+        LOG_EXTRA=" force=used-in-ticket-window"
+        echo "WARNING: deploying inside the ticket window with --force (logged)"
+    elif [ $force -eq 1 ]; then
+        LOG_EXTRA=" force=given"
+    fi
+
+    echo "== 1/6 fetch (as nexus)"
+    as_nexus "set -e; cd '$REPO'
+        [ \"\$(git rev-parse --abbrev-ref HEAD)\" = main ] || { echo 'checkout is not on main'; exit 3; }
+        [ -z \"\$(git status --porcelain --untracked-files=no)\" ] || { echo 'checkout has local changes'; exit 3; }
+        before=\$(git rev-parse --short HEAD)
+        git fetch --quiet origin main
+        git merge-base --is-ancestor HEAD origin/main || { echo 'origin/main is not a fast-forward of HEAD'; exit 3; }
+        git merge --ff-only --quiet origin/main
+        echo \"checkout: \$before -> \$(git log -1 --format='%h %s')\"" || deploy_failed fetch
+    local commit
+    commit=$(as_nexus "git -C '$REPO' rev-parse --short HEAD") || deploy_failed fetch
+
+    echo "== 2/6 migrations (as nexus, .env loaded)"
+    as_nexus "cd '$REPO' && '$VENV_PY' -c 'from dotenv import load_dotenv; load_dotenv(\".env\", override=False)
+from core import database
+applied = database.run_migrations()
+print(\"migrations applied: \" + (\", \".join(applied) or \"none\"))'" || deploy_failed migrations
+
+    echo "== 3/6 preflight (as nexus)"
+    as_nexus "cd '$REPO' && '$VENV_PY' ops/deploy/preflight.py" || deploy_failed preflight
+
+    echo "== 4/6 restart nexus.service"
+    local start
+    start=$(date +%s)
+    systemctl restart nexus.service || deploy_failed restart
+    sleep "$DEPLOY_WAIT_SECONDS"
+    [ "$(systemctl is-active nexus.service)" = active ] || {
+        journalctl -u nexus.service --since "@$start" --no-pager -o cat | tail -n 40
+        deploy_failed restart
+    }
+    echo "nexus.service: active after ${DEPLOY_WAIT_SECONDS}s"
+    echo "agents started:"
+    journalctl -u nexus.service --since "@$start" --no-pager -o cat \
+        | grep -E 'starting [0-9]+ agents|agent [a-z-]+ (started|registered)' | sed 's/^/  /'
+    echo "ERROR or CRITICAL lines since the restart:"
+    journalctl -u nexus.service --since "@$start" --no-pager -o cat \
+        | grep -E ' (ERROR|CRITICAL) ' | sed 's/^/  /' || echo "  none"
+
+    echo "== 5/6 observatory checkout (bundle from nexus, fast-forward as observatory)"
+    as_nexus "git -C '$REPO' bundle create - main 2>/dev/null" \
+        | as_observatory "cat > '$OBS_HOME/.nexus-deploy.bundle'" || deploy_failed observatory
+    as_observatory "set -e; cd '$OBS_REPO'
+        b='$OBS_HOME/.nexus-deploy.bundle'
+        trap 'rm -f \"\$b\"' EXIT
+        [ \"\$(git rev-parse --abbrev-ref HEAD)\" = main ] || { echo 'observatory checkout is not on main'; exit 3; }
+        [ -z \"\$(git status --porcelain --untracked-files=no)\" ] || { echo 'observatory checkout has local changes'; exit 3; }
+        git fetch --quiet \"\$b\" main
+        git merge-base --is-ancestor HEAD FETCH_HEAD || { echo 'not a fast-forward of the observatory checkout'; exit 3; }
+        git merge --ff-only --quiet FETCH_HEAD
+        echo \"observatory checkout: \$(git log -1 --format='%h %s')\"" || deploy_failed observatory
+    chown -R observatory:observatory "$OBS_REPO" || deploy_failed observatory
+
+    echo "== 6/6 restart nexus-observatory.service"
+    systemctl restart nexus-observatory.service || deploy_failed observatory-restart
+    sleep 3
+    [ "$(systemctl is-active nexus-observatory.service)" = active ] || deploy_failed observatory-restart
+    echo "nexus-observatory.service: active"
+
+    echo "DEPLOY OK $commit"
+}
+
+# ---------------------------------------------------------------------------
+# one-shot jobs
+# ---------------------------------------------------------------------------
+
+run_job() {  # unit label
+    local unit=$1 label=$2 start rc
+    start=$(date +%s)
+    systemctl start "$unit"
+    rc=$?
+    journalctl -u "$unit" --since "@$start" --no-pager -o cat
+    if [ $rc -eq 0 ]; then echo "$label OK"; else echo "$label FAILED (systemctl exit $rc)"; fi
+    return $rc
+}
+
+# ---------------------------------------------------------------------------
+# set-env
+# ---------------------------------------------------------------------------
+
+do_set_env() {
+    [ $# -eq 1 ] || refuse "set-env takes exactly one KEY (the value comes on stdin)"
+    local key=$1
+    in_list "$key" "${SET_ENV_KEYS[@]}" || refuse "set-env: $key is not allowed (allowed: ${SET_ENV_KEYS[*]})"
+    LOG_EXTRA=" key=$key"
+    local value=""
+    IFS= read -r value || true
+    value=${value%$'\r'}
+    # An allowlist, not a denylist: URLs and API keys need nothing else.
+    local ok_re='^[A-Za-z0-9:/._~%+=?&@,-]+$'
+    if [ -z "$value" ] || [ ${#value} -gt 512 ] || ! [[ $value =~ $ok_re ]]; then
+        refuse "set-env: value rejected (empty, longer than 512, or a character outside letters, digits and :/._~%+=?&@,-)"
+    fi
+    printf '%s\n' "$value" | as_nexus "set -eu; umask 077; f='$REPO/.env'
+        IFS= read -r v
+        t=\$(mktemp \"\$f.XXXXXX\")
+        if [ -f \"\$f\" ]; then grep -v '^$key=' \"\$f\" > \"\$t\" || true; fi
+        printf '%s=%s\n' '$key' \"\$v\" >> \"\$t\"
+        chmod 600 \"\$t\"
+        mv -f \"\$t\" \"\$f\"" || { echo "set-env: could not write $REPO/.env"; exit 1; }
+    value=""
+    case $key in
+        HC_PING_DESK | TWELVE_DATA_API_KEY)
+            echo "set $key in $REPO/.env (value not shown). It takes effect when nexus.service restarts (nexus deploy)." ;;
+        *)
+            echo "set $key in $REPO/.env (value not shown). The job reads it at its next run." ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# dispatch
+# ---------------------------------------------------------------------------
+
+[ "$(id -u)" -eq 0 ] || refuse "nexus-ops must run as root (it is the forced command of root's ops key)"
+
+CMD=${SSH_ORIGINAL_COMMAND:-}
+[ -n "$CMD" ] || { ACTION="refused"; refuse "no command given (try: status)"; }
+[ ${#CMD} -le 200 ] || { ACTION="refused"; refuse "command too long"; }
+read -r -a ARGS <<< "$CMD"
+for arg in "${ARGS[@]}"; do
+    [[ $arg =~ ^[A-Za-z0-9_.-]+$ ]] || { ACTION="refused"; refuse "unexpected characters in the command"; }
+done
+VERB=${ARGS[0]}
+REST=("${ARGS[@]:1}")
+
+case $VERB in
+    status)
+        ACTION=status
+        [ ${#REST[@]} -eq 0 ] || refuse "status takes no arguments"
+        do_status ;;
+    logs)
+        ACTION=logs
+        do_logs "${REST[@]+"${REST[@]}"}" ;;
+    deploy)
+        ACTION=deploy
+        do_deploy "${REST[@]+"${REST[@]}"}" ;;
+    backup-now)
+        ACTION=backup-now
+        [ ${#REST[@]} -eq 0 ] || refuse "backup-now takes no arguments"
+        run_job nexus-backup.service BACKUP ;;
+    restore-test)
+        ACTION=restore-test
+        [ ${#REST[@]} -eq 0 ] || refuse "restore-test takes no arguments"
+        run_job nexus-restore-test.service RESTORE-TEST
+        rc=$?
+        echo "LAST_RESTORE_TEST: $(head -n 1 "$BACKUP_DIR/LAST_RESTORE_TEST" 2>/dev/null || echo none)"
+        exit $rc ;;
+    report-now)
+        ACTION=report-now
+        [ ${#REST[@]} -eq 0 ] || refuse "report-now takes no arguments"
+        run_job nexus-evening-report.service REPORT ;;
+    set-env)
+        ACTION=set-env
+        do_set_env "${REST[@]+"${REST[@]}"}" ;;
+    *)
+        ACTION=refused
+        refuse "unknown command (allowed: status, logs [N] [unit], deploy [--force], backup-now, restore-test, report-now, set-env KEY)" ;;
+esac

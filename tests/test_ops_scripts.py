@@ -328,3 +328,34 @@ def test_runbook_names_prompts_checks_and_the_restricted_key():
     for key in ("HC_PING_DESK=", "HC_PING_BACKUP=", "HC_PING_RESTORE=", "HC_PING_OFFSITE="):
         assert key in text
     assert "hc-ping.com/" in text and not re.search(r"hc-ping\.com/[0-9a-f]{8}-", text)  # no real UUID
+
+
+# ---------------------------------------------------------------------------
+# Task A: the evening report, its units, the operator's setup page
+# ---------------------------------------------------------------------------
+
+
+def test_evening_report_starts_by_path_with_help():
+    result = subprocess.run([sys.executable, "ops/reports/evening_report.py", "--help"], cwd=REPO,
+                            env=_env_without_pythonpath(), capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("usage:")
+
+
+def test_evening_report_unit_and_timer():
+    service = _unit("nexus-evening-report.service")
+    timer = _unit("nexus-evening-report.timer")
+    assert service["User"] == "nexus" and service["Type"] == "oneshot"
+    assert service["ExecStart"] == "/home/nexus/venv/bin/python ops/reports/evening_report.py"
+    assert timer["OnCalendar"] == "*-*-* 20:00:00 Europe/Tirane"  # weekends included
+    assert timer["Persistent"] == "true" and timer["Unit"] == "nexus-evening-report.service"
+
+
+def test_operator_setup_page_has_the_one_line_and_no_forbidden_characters():
+    text = (REPO / "docs/ops/OPERATOR-SETUP.md").read_text()
+    line = ('su -s /bin/bash - nexus -c "cd ~/nexus && git pull --ff-only" && '
+            'bash /home/nexus/nexus/ops/deploy/install_ops_access.sh')
+    assert line in text
+    assert "*" not in text and "__" not in text
+    assert not re.search(r"\bsudo\b", text)
+    assert "SETUP OK: all 15 checks PASS" in text
